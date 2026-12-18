@@ -517,6 +517,26 @@ impl BlockCache {
     }
 }
 
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3400..=0x9fff | 0xf900..=0xfaff | 0x3040..=0x30ff | 0xac00..=0xd7af
+    )
+}
+
+pub fn estimate_text_tokens(text: &str) -> u64 {
+    let mut cjk = 0u64;
+    let mut other = 0u64;
+    for ch in text.chars() {
+        if is_cjk_char(ch) {
+            cjk += 1;
+        } else {
+            other += 1;
+        }
+    }
+    cjk + other.div_ceil(4)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AuditEntry {
@@ -560,6 +580,23 @@ pub struct AuditEntry {
     pub tokens_estimated: bool,
 }
 
+impl AuditEntry {
+    /// Older audit files (including records written by the original
+    /// TypeScript app) have no token fields. Fill them with a local estimate
+    /// so the audit UI and totals can still show token counts.
+    pub fn ensure_token_estimate(&mut self) {
+        if self.total_tokens.is_some() {
+            return;
+        }
+        let prompt = estimate_text_tokens(&self.system) + estimate_text_tokens(&self.user);
+        let completion = estimate_text_tokens(&self.response);
+        self.prompt_tokens = Some(prompt);
+        self.completion_tokens = Some(completion);
+        self.total_tokens = Some(prompt + completion);
+        self.tokens_estimated = true;
+    }
+}
+
 pub struct AuditLog {
     pub entries: Vec<AuditEntry>,
     path: PathBuf,
@@ -587,7 +624,8 @@ impl AuditLog {
         let skip = lines.len().saturating_sub(MAX_AUDIT_ENTRIES);
         let mut parsed_count = 0usize;
         for line in lines.iter().skip(skip) {
-            if let Ok(entry) = serde_json::from_str::<AuditEntry>(line) {
+            if let Ok(mut entry) = serde_json::from_str::<AuditEntry>(line) {
+                entry.ensure_token_estimate();
                 self.entries.push(entry);
                 parsed_count += 1;
             }
@@ -677,7 +715,15 @@ impl AuditLog {
     /// Most recent `limit` entries in chronological (oldest → newest) order.
     pub fn recent_entries(&self, limit: usize) -> Vec<AuditEntry> {
         let skip = self.entries.len().saturating_sub(limit);
-        self.entries.iter().skip(skip).cloned().collect()
+        self.entries
+            .iter()
+            .skip(skip)
+            .cloned()
+            .map(|mut entry| {
+                entry.ensure_token_estimate();
+                entry
+            })
+            .collect()
     }
 }
 
@@ -859,5 +905,18 @@ mod tests {
         let serialized = serde_json::to_string(&camel).unwrap();
         assert!(serialized.contains("durationMs"));
         assert!(serialized.contains("totalTokens"));
+    }
+
+    #[test]
+    fn legacy_entries_without_tokens_get_estimates() {
+        let mut entry: AuditEntry = serde_json::from_str(
+            r#"{"id":"old","ts":1,"status":"ok","model":"m","host":"h","durationMs":10,"chars":4,"preview":"p","docId":"d","blockId":"b","attempt":1,"system":"You are a translator","user":"你好","response":"Hello"}"#,
+        )
+        .unwrap();
+        assert!(entry.total_tokens.is_none());
+        entry.ensure_token_estimate();
+        assert!(entry.total_tokens.unwrap() > 0);
+        assert!(entry.tokens_estimated);
+        assert!(entry.response.is_empty() == false);
     }
 }

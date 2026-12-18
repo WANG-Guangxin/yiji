@@ -1094,12 +1094,28 @@ impl App {
                                 if let Some(range) = output.cursor_range {
                                     cursor_value = range.primary.ccursor.index;
                                     is_empty = range.is_empty();
-                                    if has_focus && is_empty {
+                                    if has_focus {
                                         let row = output
                                             .galley
                                             .pos_from_cursor(&range.primary)
                                             .translate(output.galley_pos.to_vec2());
-                                        caret_rect = Some((row.left(), row.top(), row.bottom()));
+                                        // egui reports the whole TextEdit as the IME area,
+                                        // which makes OS candidate windows appear at the
+                                        // bottom of the editor. Point them at the caret row.
+                                        let to_global = ui
+                                            .ctx()
+                                            .layer_transform_to_global(ui.layer_id())
+                                            .unwrap_or_default();
+                                        let ime_rect = to_global * row;
+                                        ui.ctx().output_mut(|o| {
+                                            o.ime = Some(egui::output::IMEOutput {
+                                                rect: ime_rect,
+                                                cursor_rect: ime_rect,
+                                            });
+                                        });
+                                        if is_empty {
+                                            caret_rect = Some((row.left(), row.top(), row.bottom()));
+                                        }
                                     }
                                 }
                                 let cursor_moved = cursor_value != old_cursor_index;

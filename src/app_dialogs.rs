@@ -771,33 +771,36 @@ impl App {
                                                             meta.push_str(code);
                                                         }
                                                         let mut delete_this = false;
-                                                        ui.horizontal(|ui| {
-                                                            ui.spacing_mut().item_spacing.x = 8.0;
-                                                            ui.add(
-                                                                egui::Label::new(
-                                                                    RichText::new(&meta)
-                                                                        .size(12.0)
-                                                                        .color(p.muted),
+                                                        ui.with_layout(
+                                                            Layout::right_to_left(Align::Min),
+                                                            |ui| {
+                                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                                if theme::button(
+                                                                    ui,
+                                                                    ("audit_detail_delete", entry.id.as_str()),
+                                                                    if zh { "删除此条" } else { "Delete" },
+                                                                    theme::ButtonKind::Header,
+                                                                    false,
                                                                 )
-                                                                .wrap(),
-                                                            );
-                                                            ui.with_layout(
-                                                                Layout::right_to_left(Align::Center),
-                                                                |ui| {
-                                                                    if theme::button(
-                                                                        ui,
-                                                                        ("audit_detail_delete", entry.id.as_str()),
-                                                                        if zh { "删除此条" } else { "Delete" },
-                                                                        theme::ButtonKind::Header,
-                                                                        false,
-                                                                    )
-                                                                    .clicked()
-                                                                    {
-                                                                        delete_this = true;
-                                                                    }
-                                                                },
-                                                            );
-                                                        });
+                                                                .clicked()
+                                                                {
+                                                                    delete_this = true;
+                                                                }
+                                                                ui.with_layout(
+                                                                    Layout::left_to_right(Align::Min),
+                                                                    |ui| {
+                                                                        ui.add(
+                                                                            egui::Label::new(
+                                                                                RichText::new(&meta)
+                                                                                    .size(12.0)
+                                                                                    .color(p.muted),
+                                                                            )
+                                                                            .wrap(),
+                                                                        );
+                                                                    },
+                                                                );
+                                                            },
+                                                        );
                                                         if delete_this {
                                                             delete_id = Some(entry.id.clone());
                                                         }
