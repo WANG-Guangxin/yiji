@@ -108,9 +108,18 @@ fn ime_area_rect(row: Rect, clip_right: f32, windows: bool) -> Rect {
     }
 }
 
-fn caret_span(row: Rect, font_row_height: f32) -> (f32, f32) {
+/// Vertical caret bounds matching CodeMirror's inline-range cursor:
+/// from baseline - font ascent to baseline + font descent, using the glyph
+/// metrics of the row where the caret sits.
+fn caret_span(row: Rect, galley_pos_y: f32, glyph_metrics: Option<(f32, f32, f32)>) -> (f32, f32) {
+    if let Some((baseline_rel, ascent, font_height)) = glyph_metrics {
+        let baseline = galley_pos_y + baseline_rel;
+        let ascent = ascent.clamp(0.0, font_height);
+        let descent = (font_height - ascent).max(0.0);
+        return (baseline - ascent, baseline + descent);
+    }
     let center = (row.top() + row.bottom()) * 0.5;
-    let height = font_row_height.min(row.height()).max(1.0);
+    let height = row.height().max(1.0);
     (center - height * 0.5, center + height * 0.5)
 }
 
@@ -1120,14 +1129,25 @@ impl App {
                                             .galley
                                             .pos_from_cursor(&range.primary)
                                             .translate(output.galley_pos.to_vec2());
-                                        // CodeMirror sizes its caret from the browser text
-                                        // range (the font's natural row height), centered in
-                                        // the 1.78 line box, not the whole 26.7px row.
-                                        let natural_height = ui.fonts(|f| {
-                                            f.row_height(&FontId::proportional(font_size))
-                                        });
-                                        let (caret_top, caret_bottom) =
-                                            caret_span(row, natural_height);
+                                        // CodeMirror draws the caret over the inline text
+                                        // range: baseline - ascent to baseline + descent,
+                                        // not the whole 1.78 line box.
+                                        let row_local_y = row.min.y - output.galley_pos.y;
+                                        let glyph_metrics = output
+                                            .galley
+                                            .rows
+                                            .iter()
+                                            .find(|r| {
+                                                row_local_y + 0.5 >= r.rect.min.y
+                                                    && row_local_y + 0.5 < r.rect.max.y
+                                            })
+                                            .and_then(|r| r.glyphs.first())
+                                            .map(|g| (g.pos.y, g.font_ascent, g.font_height));
+                                        let (caret_top, caret_bottom) = caret_span(
+                                            row,
+                                            output.galley_pos.y,
+                                            glyph_metrics,
+                                        );
                                         let caret_thin = egui::Rect::from_min_max(
                                             egui::pos2(row.left(), caret_top),
                                             egui::pos2(row.left(), caret_bottom),

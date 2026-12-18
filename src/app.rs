@@ -1219,14 +1219,17 @@ mod parity_tests {
     }
 
     #[test]
-    fn caret_height_matches_font_row_height_centered_in_line_box() {
-        let row = Rect::from_min_max(egui::pos2(62.4, 145.0), egui::pos2(62.4, 171.7));
-        let (top, bottom) = caret_span(row, 21.71875);
+    fn caret_height_uses_baseline_and_font_metrics() {
+        let row = Rect::from_min_max(egui::pos2(62.4, 145.0), egui::pos2(62.4, 172.0));
+        // baseline relative to the galley (glyph.pos.y), font ascent, font height
+        let (top, bottom) = caret_span(row, 117.0, Some((18.0, 17.40625, 21.71875)));
+        let baseline = 117.0 + 18.0;
+        assert!((top - (baseline - 17.40625)).abs() < 0.001);
+        assert!((bottom - (baseline + 4.3125)).abs() < 0.001);
         assert!((bottom - top - 21.71875).abs() < 0.001);
-        assert!(((top + bottom) * 0.5 - (145.0 + 171.7) * 0.5).abs() < 0.001);
-        // Clamp if a font metric is ever taller than the configured line box.
-        let (top, bottom) = caret_span(row, 50.0);
-        assert!((top - 145.0).abs() < 0.001);
-        assert!((bottom - 171.7).abs() < 0.001);
+        // Fallback for an empty row: full row height centered.
+        let (top, bottom) = caret_span(row, 117.0, None);
+        assert_eq!(top, 145.0);
+        assert_eq!(bottom, 172.0);
     }
 }
