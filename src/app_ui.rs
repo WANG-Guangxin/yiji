@@ -742,6 +742,8 @@ impl App {
             return;
         };
         let font_size = self.font_size;
+        let old_cursor_index = self.cursor_index;
+        let mut caret_activity = self.caret_activity;
         let blocks_meta: Vec<(usize, usize)> = self
             .panel_blocks
             .iter()
@@ -796,6 +798,10 @@ impl App {
                                             font_size * 1.78,
                                         )
                                     };
+                                // The built-in egui caret expands the row rect by 1.5px on
+                                // each side. CodeMirror's caret is exactly the line box
+                                // height (font-size * 1.78), 2px wide in the accent color.
+                                ui.visuals_mut().text_cursor.stroke = egui::Stroke::NONE;
                                 let output = TextEdit::multiline(&mut tab.content)
                                     .font(FontId::proportional(font_size))
                                     .desired_width(f32::INFINITY)
@@ -804,6 +810,64 @@ impl App {
                                     .layouter(&mut layouter)
                                     .lock_focus(true)
                                     .show(ui);
+                                let has_focus = output.response.has_focus();
+                                let now = ui.ctx().input(|i| i.time);
+                                let viewport_focused = ui.ctx().input(|i| i.focused);
+                                let mut is_empty = false;
+                                let mut caret_rect = None;
+                                if let Some(range) = output.cursor_range {
+                                    cursor_value = range.primary.ccursor.index;
+                                    is_empty = range.is_empty();
+                                    if has_focus && is_empty {
+                                        let row = output
+                                            .galley
+                                            .pos_from_cursor(&range.primary)
+                                            .translate(output.galley_pos.to_vec2());
+                                        caret_rect = Some((row.left(), row.top(), row.bottom()));
+                                    }
+                                }
+                                let cursor_moved = cursor_value != old_cursor_index;
+                                let key_or_text = ui.input(|i| {
+                                    i.events.iter().any(|event| {
+                                        matches!(
+                                            event,
+                                            egui::Event::Key { .. } | egui::Event::Text(_)
+                                        )
+                                    })
+                                });
+                                if has_focus
+                                    && (output.response.changed()
+                                        || output.response.clicked()
+                                        || output.response.dragged()
+                                        || cursor_moved
+                                        || key_or_text)
+                                {
+                                    caret_activity = now;
+                                }
+                                if let Some((x, top, bottom)) = caret_rect {
+                                    let phase = (now - caret_activity).max(0.0) % 1.2;
+                                    if viewport_focused && is_empty && phase < 0.6 {
+                                        let rect = egui::Rect::from_min_max(
+                                            egui::pos2(x - 1.0, top),
+                                            egui::pos2(x + 1.0, bottom),
+                                        );
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            egui::CornerRadius::ZERO,
+                                            p.accent,
+                                        );
+                                    }
+                                    if viewport_focused && is_empty {
+                                        let wake = if phase < 0.6 {
+                                            0.6 - phase
+                                        } else {
+                                            1.2 - phase
+                                        };
+                                        ui.ctx().request_repaint_after(Duration::from_secs_f64(
+                                            wake.max(0.01),
+                                        ));
+                                    }
+                                }
                                 // TS editor content padding-bottom: 140px (26 + 114).
                                 ui.add_space(114.0);
                                 output
@@ -852,6 +916,7 @@ impl App {
         self.frame_editor_offset = editor_offset;
         self.editor_max = editor_max;
         self.cursor_index = cursor_index;
+        self.caret_activity = caret_activity;
         self.editor_blocks_screen = raw_screen;
         self.editor_inner_top = inner_top;
         self.sync.editor_blocks = self

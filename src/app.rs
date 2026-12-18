@@ -141,6 +141,7 @@ pub struct App {
     pub editor_blocks_screen: Vec<(f32, f32)>,
     pub editor_inner_top: f32,
     pub cursor_index: usize,
+    pub caret_activity: f64,
     pub settings_open: bool,
     pub settings_draft: Config,
     pub settings_glossary: String,
@@ -200,6 +201,7 @@ impl App {
             editor_blocks_screen: Vec::new(),
             editor_inner_top: 0.0,
             cursor_index: 0,
+            caret_activity: 0.0,
             settings_open: false,
             settings_glossary: String::new(),
             key_draft: String::new(),
@@ -685,7 +687,46 @@ fn write_text_file(path: &Path, content: &str, crlf: bool) -> std::io::Result<()
 
 pub fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    let candidates: &[(&str, u32)] = &[
+
+    fn load_first(
+        fonts: &mut egui::FontDefinitions,
+        key: &str,
+        candidates: &[(&'static str, u32)],
+    ) -> Option<&'static str> {
+        for (path, index) in candidates {
+            if let Ok(bytes) = fs::read(path) {
+                let mut data = egui::FontData::from_owned(bytes);
+                data.index = *index;
+                fonts.font_data.insert(key.to_string(), Arc::new(data));
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    // Match the original CSS font stacks:
+    // UI:  -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    //      "Microsoft YaHei", "Noto Sans CJK SC", sans-serif
+    // Mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace
+    let ui_candidates: &[(&str, u32)] = &[
+        ("C:\\Windows\\Fonts\\segoeui.ttf", 0),
+        ("/System/Library/Fonts/SFNS.ttf", 0),
+        ("/System/Library/Fonts/Helvetica.ttc", 0),
+        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),
+        ("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 2),
+        ("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", 0),
+        ("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", 0),
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
+    ];
+    let mono_candidates: &[(&str, u32)] = &[
+        ("C:\\Windows\\Fonts\\consola.ttf", 0),
+        ("/System/Library/Fonts/Menlo.ttc", 0),
+        ("/System/Library/Fonts/SFNSMono.ttf", 0),
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 0),
+        ("/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf", 0),
+        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),
+    ];
+    let cjk_candidates: &[(&str, u32)] = &[
         ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),
         ("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 2),
         ("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0),
@@ -693,35 +734,50 @@ pub fn setup_fonts(ctx: &egui::Context) {
         ("C:\\Windows\\Fonts\\msyh.ttc", 0),
         ("/System/Library/Fonts/PingFang.ttc", 0),
     ];
-    let symbol_candidates = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/freefont/FreeSerif.ttf",
-        "C:\\Windows\\Fonts\\seguisym.ttf",
-        "/System/Library/Fonts/Apple Symbols.ttf",
+    let symbol_candidates: &[(&str, u32)] = &[
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
+        ("/usr/share/fonts/truetype/freefont/FreeSerif.ttf", 0),
+        ("C:\\Windows\\Fonts\\seguisym.ttf", 0),
+        ("/System/Library/Fonts/Apple Symbols.ttf", 0),
     ];
-    for path in symbol_candidates {
-        if let Ok(bytes) = fs::read(path) {
-            fonts
-                .font_data
-                .insert("symbols".to_string(), Arc::new(egui::FontData::from_owned(bytes)));
-            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                let list = fonts.families.entry(family).or_default();
-                list.push("symbols".to_string());
-            }
+
+    let ui_path = load_first(&mut fonts, "system_ui", ui_candidates);
+    let mono_path = load_first(&mut fonts, "system_mono", mono_candidates);
+    let mut cjk_key: Option<&str> = None;
+    for (path, index) in cjk_candidates {
+        if Some(*path) == ui_path {
+            cjk_key = Some("system_ui");
             break;
         }
-    }
-    for (path, index) in candidates {
         if let Ok(bytes) = fs::read(path) {
             let mut data = egui::FontData::from_owned(bytes);
             data.index = *index;
-            fonts.font_data.insert("cjk".to_string(), Arc::new(data));
-            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                let list = fonts.families.entry(family).or_default();
-                list.push("cjk".to_string());
-            }
+            fonts.font_data.insert("system_cjk".to_string(), Arc::new(data));
+            cjk_key = Some("system_cjk");
             break;
         }
+    }
+    let symbol_loaded = load_first(&mut fonts, "symbols", symbol_candidates).is_some();
+
+    for (family, primary) in [
+        (egui::FontFamily::Proportional, ui_path.map(|_| "system_ui")),
+        (egui::FontFamily::Monospace, mono_path.map(|_| "system_mono")),
+    ] {
+        let mut families = fonts.families.remove(&family).unwrap_or_default();
+        let mut ordered = Vec::new();
+        if let Some(primary) = primary {
+            ordered.push(primary.to_string());
+        }
+        if let Some(cjk) = cjk_key {
+            if Some(cjk) != primary {
+                ordered.push(cjk.to_string());
+            }
+        }
+        if symbol_loaded {
+            ordered.push("symbols".to_string());
+        }
+        ordered.append(&mut families);
+        fonts.families.insert(family, ordered);
     }
     ctx.set_fonts(fonts);
 }
