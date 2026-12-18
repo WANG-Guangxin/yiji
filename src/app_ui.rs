@@ -41,6 +41,58 @@ fn paint_dotted_underline(ui: &Ui, rect: Rect, color: Color32) {
     }
 }
 
+fn find_matches(text: &str, query: &str) -> Vec<(usize, usize)> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let qchars: Vec<String> = query.chars().map(|c| c.to_lowercase().collect()).collect();
+    let boundaries: Vec<(usize, char)> = text.char_indices().collect();
+    let mut matches = Vec::new();
+    let mut i = 0usize;
+    while i + qchars.len() <= boundaries.len() {
+        let mut ok = true;
+        for (j, q) in qchars.iter().enumerate() {
+            let ch = boundaries[i + j].1;
+            if !ch.to_lowercase().eq(q.chars()) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            let start = boundaries[i].0;
+            let last = boundaries[i + qchars.len() - 1];
+            let end = last.0 + last.1.len_utf8();
+            matches.push((start, end));
+            i += qchars.len();
+        } else {
+            i += 1;
+        }
+    }
+    matches
+}
+
+fn char_index_at_byte(text: &str, byte: usize) -> usize {
+    text[..byte.min(text.len())].chars().count()
+}
+
+fn line_start_char(text: &str, line: usize) -> usize {
+    if line <= 1 {
+        return 0;
+    }
+    let mut current = 1usize;
+    let mut chars = 0usize;
+    for ch in text.chars() {
+        if current >= line {
+            break;
+        }
+        chars += 1;
+        if ch == '\n' {
+            current += 1;
+        }
+    }
+    chars
+}
+
 impl App {
     pub fn flush_debounced_actions(&mut self, ctx: &egui::Context) {
         if let Some((_, at)) = &self.toast {
@@ -52,7 +104,7 @@ impl App {
             if let Some(at) = self.retranslate_at {
                 if Instant::now() >= at {
                     let current = self.active_tab().map(|t| t.content.clone()).unwrap_or_default();
-                    if current != self.last_translated_content {
+                    if self.retranslate_force || current != self.last_translated_content {
                         self.start_translation();
                     } else {
                         self.retranslate_at = None;
@@ -69,6 +121,15 @@ impl App {
 
     pub fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let events = ctx.input(|i| i.events.clone());
+        // CodeMirror's search keymap uses F3 / Shift+F3 for next/previous.
+        for event in &events {
+            if let egui::Event::Key { key, pressed: true, modifiers, .. } = event {
+                if matches!(key, egui::Key::F3) {
+                    self.find_open = true;
+                    self.find_jump = Some(if modifiers.shift { -1 } else { 1 });
+                }
+            }
+        }
         for event in events {
             let egui::Event::Key { key, pressed: true, modifiers, .. } = event else { continue };
             if !modifiers.command || modifiers.alt {
@@ -77,22 +138,10 @@ impl App {
             let shift = modifiers.shift;
             match (key, shift) {
                 (egui::Key::N, false) => self.new_tab(),
-                (egui::Key::O, false) => {
-                    self.file_dialog = Some(FileDialogState {
-                        kind: DialogKind::Open,
-                        path: self
-                            .active_tab()
-                            .and_then(|t| t.path.as_ref())
-                            .map(|p| p.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default())
-                            .unwrap_or_else(|| storage::data_dir().to_string_lossy().to_string()),
-                        error: String::new(),
-                    });
-                }
+                (egui::Key::O, false) => self.launch_open_dialog(),
                 (egui::Key::S, false) => {
                     let index = self.active;
-                    if !self.save_tab(index, false) {
-                        // Save-as dialog is opened inside save_tab when needed.
-                    }
+                    self.save_tab(index, false);
                 }
                 (egui::Key::S, true) => {
                     let index = self.active;
@@ -103,6 +152,13 @@ impl App {
                         let id = tab.id;
                         self.close_tab_request(id);
                     }
+                }
+                (egui::Key::Q, false) => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                (egui::Key::F, false) => {
+                    self.find_open = true;
+                    self.find_focus = true;
                 }
                 (egui::Key::T, true) => self.toggle_panel(),
                 (egui::Key::R, true) => {
@@ -137,38 +193,31 @@ impl App {
         }
         for file in dropped {
             if let Some(path) = file.path {
-                if let Err(err) = self.open_path(&path, true) {
-                    self.toast_error(err);
-                }
+                self.open_path_with_toast(&path, true);
             }
         }
     }
 
-    pub fn toast_error(&mut self, err: String) {
-        let message = match err.as_str() {
-            "TOO_LARGE" => self.t("文件超过 5 MB，暂不支持打开", "File is larger than 5 MB").to_string(),
+    pub fn toast_error_for(&mut self, err: String, path: &Path) {
+        let base = match err.as_str() {
+            "TOO_LARGE" => self.t("文件超过 5 MB，暂不支持打开", "Files larger than 5 MB are not supported yet").to_string(),
             "BINARY" => self.t("这看起来不是文本文件", "This does not look like a text file").to_string(),
             _ => self.t("无法打开这个文件", "Could not open this file").to_string(),
         };
-        self.show_toast(message);
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.to_string_lossy().to_string());
+        self.show_toast(format!("{base}：{name}"));
     }
 
     pub fn top_bar(&mut self, ctx: &egui::Context) {
         let p = theme::palette_ctx(ctx);
         let zh = self.lang == Lang::Zh;
-        let mut action_new = false;
-        let mut action_open = false;
-        let mut action_save = false;
-        let mut action_save_as = false;
-        let mut action_close_tab = false;
-        let mut action_retranslate = false;
-        let mut action_zoom: Option<f32> = None;
-        let mut action_zoom_reset = false;
+        let mut menu_action: Option<&'static str> = None;
         let mut clicked_tab: Option<u64> = None;
         let mut close_tab: Option<u64> = None;
         let mut toggle_translate = false;
-        let mut open_settings = false;
-        let mut open_audit = false;
         let mut menu_clicked = false;
         let mut menu_rect = Rect::NOTHING;
         let active = self.active;
@@ -228,6 +277,11 @@ impl App {
                                         let name = tab.name.clone();
                                         let dirty = tab.dirty;
                                         let selected = index == active;
+                                        let title = tab
+                                            .path
+                                            .as_ref()
+                                            .map(|path| path.to_string_lossy().to_string())
+                                            .unwrap_or_else(|| name.clone());
                                         let tab_font = FontId::proportional(13.0);
                                         let max_name_w = if dirty { 159.0 } else { 169.0 };
                                         let measure = theme::layout_no_wrap(ui, &name, tab_font.clone(), p.fg);
@@ -255,6 +309,7 @@ impl App {
                                             ui.id().with(("tab", tab_id)),
                                             Sense::click(),
                                         );
+                                        let tab_resp = tab_resp.on_hover_text(title);
                                         let close_resp = ui.interact(
                                             close_rect,
                                             ui.id().with(("tab_close", tab_id)),
@@ -335,7 +390,13 @@ impl App {
                                                 close_color,
                                             );
                                         }
-                                        if close_resp.clicked() {
+                                        let middle_clicked = ui.input(|i| {
+                                            i.pointer.button_clicked(egui::PointerButton::Middle)
+                                                && i.pointer
+                                                    .interact_pos()
+                                                    .is_some_and(|pos| tab_rect.contains(pos))
+                                        });
+                                        if close_resp.clicked() || middle_clicked {
                                             close_tab = Some(tab_id);
                                         } else if tab_resp.clicked() {
                                             clicked_tab = Some(tab_id);
@@ -356,7 +417,7 @@ impl App {
                     p,
                 );
                 if plus_resp.on_hover_text(new_tooltip).clicked() {
-                    action_new = true;
+                    menu_action = Some("new");
                 }
                 let translate_resp = paint_bar_button(
                     ui,
@@ -389,18 +450,25 @@ impl App {
         }
 
         if self.menu_open {
-            let menu_w = 232.0;
+            let menu_w = 244.0;
             let screen = ctx.screen_rect();
             let mut pos = egui::pos2(menu_rect.right() - menu_w, menu_rect.bottom() + 4.0);
             pos.x = pos
                 .x
                 .clamp(screen.left() + 6.0, (screen.right() - menu_w - 6.0).max(screen.left() + 6.0));
-            pos.y = pos.y.min((screen.bottom() - 320.0).max(screen.top() + 6.0));
+            pos.y = pos.y.min((screen.bottom() - 560.0).max(screen.top() + 6.0));
             let item_w = menu_w - 12.0;
             let mut close_menu = false;
+            let clicked_item = |ui: &mut Ui, id: &'static str, label: &str, shortcut: &str, action: &'static str, close: &mut bool, chosen: &mut Option<&'static str>| {
+                if theme::menu_item(ui, id, label, shortcut, item_w).clicked() {
+                    *chosen = Some(action);
+                    *close = true;
+                }
+            };
             let area = egui::Area::new(egui::Id::new("app_menu"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(pos)
+                .default_size(egui::vec2(menu_w, 620.0f32.min((screen.height() - 60.0).max(160.0))))
                 .show(ctx, |ui| {
                     egui::Frame::new()
                         .fill(p.bg)
@@ -416,142 +484,47 @@ impl App {
                         .show(ui, |ui| {
                             ui.set_width(item_w);
                             ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
-                            let new_lbl = if zh { "新建" } else { "New" };
-                            let open_lbl = if zh { "打开…" } else { "Open…" };
-                            let save_lbl = if zh { "保存" } else { "Save" };
-                            let save_as_lbl = if zh { "另存为…" } else { "Save As…" };
-                            let close_lbl = if zh { "关闭标签" } else { "Close Tab" };
-                            let retrans_lbl = if zh { "重新翻译" } else { "Re-translate" };
-                            let audit_lbl = if zh { "AI 审计" } else { "AI Audit" };
-                            let settings_lbl = if zh { "设置" } else { "Settings" };
-                            let zoom_in_lbl = if zh { "放大" } else { "Zoom In" };
-                            let zoom_out_lbl = if zh { "缩小" } else { "Zoom Out" };
-                            let zoom_reset_lbl = if zh { "重置缩放" } else { "Reset Zoom" };
-
-                            if theme::menu_item(ui, "menu_new", new_lbl, "Ctrl+N", item_w)
-                                .clicked()
-                            {
-                                action_new = true;
-                                close_menu = true;
-                            }
-                            if theme::menu_item(ui, "menu_open", open_lbl, "Ctrl+O", item_w)
-                                .clicked()
-                            {
-                                action_open = true;
-                                close_menu = true;
-                            }
-                            if theme::menu_item(ui, "menu_save", save_lbl, "Ctrl+S", item_w)
-                                .clicked()
-                            {
-                                action_save = true;
-                                close_menu = true;
-                            }
-                            if theme::menu_item(
-                                ui,
-                                "menu_save_as",
-                                save_as_lbl,
-                                "Ctrl+Shift+S",
-                                item_w,
-                            )
-                            .clicked()
-                            {
-                                action_save_as = true;
-                                close_menu = true;
-                            }
-                            if theme::menu_item(
-                                ui,
-                                "menu_close_tab",
-                                close_lbl,
-                                "Ctrl+W",
-                                item_w,
-                            )
-                            .clicked()
-                            {
-                                action_close_tab = true;
-                                close_menu = true;
-                            }
-                            ui.add_space(4.0);
-                            let rect = ui.available_rect_before_wrap();
-                            ui.painter().hline(
-                                rect.x_range(),
-                                rect.top(),
-                                Stroke::new(1.0, p.border),
-                            );
-                            ui.add_space(4.0);
-                            if theme::menu_item(
-                                ui,
-                                "menu_retranslate",
-                                retrans_lbl,
-                                "Ctrl+Shift+R",
-                                item_w,
-                            )
-                            .clicked()
-                            {
-                                action_retranslate = true;
-                                close_menu = true;
-                            }
-                            if theme::menu_item(
-                                ui,
-                                "menu_audit",
-                                audit_lbl,
-                                "Ctrl+Shift+A",
-                                item_w,
-                            )
-                            .clicked()
-                            {
-                                open_audit = true;
-                                close_menu = true;
-                            }
-                            if theme::menu_item(
-                                ui,
-                                "menu_settings",
-                                settings_lbl,
-                                "Ctrl+,",
-                                item_w,
-                            )
-                            .clicked()
-                            {
-                                open_settings = true;
-                                close_menu = true;
-                            }
-                            ui.add_space(4.0);
-                            let rect = ui.available_rect_before_wrap();
-                            ui.painter().hline(
-                                rect.x_range(),
-                                rect.top(),
-                                Stroke::new(1.0, p.border),
-                            );
-                            ui.add_space(4.0);
-                            if theme::menu_item(ui, "menu_zoom_in", zoom_in_lbl, "Ctrl+=", item_w)
-                                .clicked()
-                            {
-                                action_zoom = Some(1.0);
-                                close_menu = true;
-                            }
-                            if theme::menu_item(
-                                ui,
-                                "menu_zoom_out",
-                                zoom_out_lbl,
-                                "Ctrl+-",
-                                item_w,
-                            )
-                            .clicked()
-                            {
-                                action_zoom = Some(-1.0);
-                                close_menu = true;
-                            }
-                            if theme::menu_item(
-                                ui,
-                                "menu_zoom_reset",
-                                zoom_reset_lbl,
-                                "Ctrl+0",
-                                item_w,
-                            )
-                            .clicked()
-                            {
-                                action_zoom_reset = true;
-                                close_menu = true;
-                            }
+                            ScrollArea::vertical()
+                                .id_salt("app_menu_scroll")
+                                .max_height((screen.height() - 100.0).max(140.0))
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                            ui.set_width(item_w);
+                            ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
+                            let sep = |ui: &mut Ui| {
+                                ui.add_space(4.0);
+                                let rect = ui.available_rect_before_wrap();
+                                ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, p.border));
+                                ui.add_space(4.0);
+                            };
+                            let redo_shortcut = if cfg!(target_os = "macos") { "⇧⌘Z" } else { "Ctrl+Y" };
+                            clicked_item(ui, "menu_new", if zh { "新建" } else { "New" }, "Ctrl+N", "new", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_open", if zh { "打开…" } else { "Open…" }, "Ctrl+O", "open", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_save", if zh { "保存" } else { "Save" }, "Ctrl+S", "save", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_save_as", if zh { "另存为…" } else { "Save As…" }, "Ctrl+Shift+S", "save-as", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_close_tab", if zh { "关闭标签" } else { "Close Tab" }, "Ctrl+W", "close-tab", &mut close_menu, &mut menu_action);
+                            sep(ui);
+                            clicked_item(ui, "menu_undo", if zh { "撤销" } else { "Undo" }, "Ctrl+Z", "undo", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_redo", if zh { "重做" } else { "Redo" }, redo_shortcut, "redo", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_cut", if zh { "剪切" } else { "Cut" }, "Ctrl+X", "cut", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_copy", if zh { "复制" } else { "Copy" }, "Ctrl+C", "copy", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_paste", if zh { "粘贴" } else { "Paste" }, "Ctrl+V", "paste", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_select_all", if zh { "全选" } else { "Select All" }, "Ctrl+A", "select-all", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_find", if zh { "查找" } else { "Find" }, "Ctrl+F", "find", &mut close_menu, &mut menu_action);
+                            sep(ui);
+                            clicked_item(ui, "menu_zoom_in", if zh { "放大字号" } else { "Zoom In" }, "Ctrl+=", "zoom-in", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_zoom_out", if zh { "缩小字号" } else { "Zoom Out" }, "Ctrl+-", "zoom-out", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_zoom_reset", if zh { "重置字号" } else { "Reset Zoom" }, "Ctrl+0", "zoom-reset", &mut close_menu, &mut menu_action);
+                            sep(ui);
+                            clicked_item(ui, "menu_translate", if zh { "翻译" } else { "Translate" }, "Ctrl+Shift+T", "translate", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_retranslate", if zh { "重新翻译" } else { "Translate Again" }, "Ctrl+Shift+R", "retranslate", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_audit", if zh { "AI 审计" } else { "AI Audit" }, "Ctrl+Shift+A", "audit", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_settings", if zh { "设置" } else { "Settings" }, "Ctrl+,", "settings", &mut close_menu, &mut menu_action);
+                            sep(ui);
+                            clicked_item(ui, "menu_quit", if zh { "退出" } else { "Quit" }, "", "quit", &mut close_menu, &mut menu_action);
+                            sep(ui);
+                            clicked_item(ui, "menu_about", if zh { "关于 Yiji" } else { "About Yiji" }, "", "about", &mut close_menu, &mut menu_action);
+                                });
                         });
                 });
             let area_rect = area.response.rect;
@@ -567,41 +540,8 @@ impl App {
             }
         }
 
-        if action_new {
-            self.new_tab();
-        }
-        if action_open {
-            self.file_dialog = Some(FileDialogState {
-                kind: DialogKind::Open,
-                path: self
-                    .active_tab()
-                    .and_then(|t| t.path.as_ref())
-                    .map(|p| p.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default())
-                    .unwrap_or_else(|| ".".into()),
-                error: String::new(),
-            });
-        }
-        if action_save {
-            let index = self.active;
-            self.save_tab(index, false);
-        }
-        if action_save_as {
-            let index = self.active;
-            self.save_tab(index, true);
-        }
-        if action_close_tab {
-            if let Some(id) = self.active_tab().map(|tab| tab.id) {
-                self.close_tab_request(id);
-            }
-        }
-        if action_retranslate && self.panel_visible {
-            self.start_translation();
-        }
-        if let Some(delta) = action_zoom {
-            self.zoom(delta);
-        }
-        if action_zoom_reset {
-            self.zoom_reset();
+        if let Some(action) = menu_action {
+            self.handle_menu_action(ctx, action);
         }
         if let Some(id) = clicked_tab {
             self.activate_tab(id);
@@ -612,11 +552,148 @@ impl App {
         if toggle_translate {
             self.toggle_panel();
         }
-        if open_settings {
-            self.open_settings();
+    }
+
+    fn edit_state(&self, ctx: &egui::Context) -> (egui::Id, egui::widgets::text_edit::TextEditState, egui::text::CCursorRange) {
+        let tab = self.active_tab();
+        let id = egui::Id::new(("yiji_editor", tab.map(|t| t.id).unwrap_or(0)));
+        let state = egui::widgets::text_edit::TextEditState::load(ctx, id)
+            .unwrap_or_default();
+        let cursor = state.cursor.char_range().unwrap_or_else(|| {
+            let max_chars = tab.map(|t| t.content.chars().count()).unwrap_or(0);
+            egui::text::CCursorRange::one(egui::text::CCursor::new(
+                self.cursor_index.min(max_chars),
+            ))
+        });
+        (id, state, cursor)
+    }
+
+    fn edit_undo_redo(&mut self, ctx: &egui::Context, redo: bool) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let (id, mut state, cursor) = self.edit_state(ctx);
+        let current = (cursor, tab.content.clone());
+        let mut undoer = state.undoer();
+        let result = if redo {
+            undoer.redo(&current).cloned()
+        } else {
+            undoer.undo(&current).cloned()
+        };
+        state.set_undoer(undoer);
+        let Some((new_range, new_text)) = result else { return };
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            if tab.content != new_text {
+                tab.content = new_text;
+                tab.dirty = true;
+                if self.panel_visible && !self.find_open {
+                    self.retranslate_at = Some(Instant::now() + Duration::from_millis(1200));
+                }
+                self.mark_session_changed();
+            }
         }
-        if open_audit {
-            self.open_audit();
+        state.cursor.set_char_range(Some(new_range));
+        state.store(ctx, id);
+        self.cursor_index = new_range.primary.index;
+        self.pending_focus_editor = true;
+    }
+
+    fn edit_select_all(&mut self, ctx: &egui::Context) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let chars = tab.content.chars().count();
+        let (id, mut state, _) = self.edit_state(ctx);
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(chars),
+        )));
+        state.store(ctx, id);
+        self.cursor_index = chars;
+        self.pending_focus_editor = true;
+    }
+
+    fn edit_cut_copy(&mut self, ctx: &egui::Context, cut: bool) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let (id, mut state, cursor) = self.edit_state(ctx);
+        let sorted = cursor.sorted();
+        let start_char = sorted[0].index.min(tab.content.chars().count());
+        let end_char = sorted[1].index.min(tab.content.chars().count());
+        let byte_at = |text: &str, char_idx: usize| -> usize {
+            text.char_indices()
+                .nth(char_idx)
+                .map(|(b, _)| b)
+                .unwrap_or(text.len())
+        };
+        let start_b = byte_at(&tab.content, start_char);
+        let end_b = byte_at(&tab.content, end_char);
+        if start_b < end_b {
+            ctx.copy_text(tab.content[start_b..end_b].to_string());
+        }
+        if cut && start_b < end_b {
+            let new_range = egui::text::CCursorRange::one(egui::text::CCursor::new(start_char));
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                tab.content.replace_range(start_b..end_b, "");
+                tab.dirty = true;
+                if self.panel_visible && !self.find_open {
+                    self.retranslate_at = Some(Instant::now() + Duration::from_millis(1200));
+                }
+                self.mark_session_changed();
+            }
+            state.cursor.set_char_range(Some(new_range));
+            state.store(ctx, id);
+            self.cursor_index = start_char;
+        }
+        self.pending_focus_editor = true;
+    }
+
+    pub fn handle_menu_action(&mut self, ctx: &egui::Context, action: &str) {
+        match action {
+            "new" => self.new_tab(),
+            "open" => self.launch_open_dialog(),
+            "save" => {
+                let index = self.active;
+                self.save_tab(index, false);
+            }
+            "save-as" => {
+                let index = self.active;
+                self.save_tab(index, true);
+            }
+            "close-tab" => {
+                if let Some(id) = self.active_tab().map(|tab| tab.id) {
+                    self.close_tab_request(id);
+                }
+            }
+            "quit" => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            "undo" => self.edit_undo_redo(ctx, false),
+            "redo" => self.edit_undo_redo(ctx, true),
+            "select-all" => self.edit_select_all(ctx),
+            "cut" | "copy" => self.edit_cut_copy(ctx, action == "cut"),
+            "paste" => {
+                self.pending_focus_editor = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            }
+            "find" => {
+                self.find_open = true;
+                self.find_focus = true;
+            }
+            "zoom-in" => self.zoom(1.0),
+            "zoom-out" => self.zoom(-1.0),
+            "zoom-reset" => self.zoom_reset(),
+            "translate" => self.toggle_panel(),
+            "retranslate" => {
+                if self.panel_visible {
+                    self.start_translation();
+                }
+            }
+            "audit" => self.open_audit(),
+            "settings" => self.open_settings(),
+            "about" => {
+                let body = self.t(
+                    "Yiji 是一个极简记事本，带 AI 翻译。",
+                    "Yiji is a minimal notepad with AI translation.",
+                );
+                self.show_toast(format!("Yiji {} — {}", env!("CARGO_PKG_VERSION"), body));
+            }
+            _ => {}
         }
     }
 
@@ -689,8 +766,15 @@ impl App {
                                         BlockUiState::Pending | BlockUiState::Streaming => p.muted,
                                         BlockUiState::Done | BlockUiState::Error => p.fg,
                                     };
+                                    let text = if matches!(block.state, BlockUiState::Streaming)
+                                        && block.translated.is_empty()
+                                    {
+                                        " "
+                                    } else {
+                                        block.display_text()
+                                    };
                                     let label = egui::Label::new(
-                                        RichText::new(block.display_text())
+                                        RichText::new(text)
                                             .font(FontId::proportional(font_size))
                                             .color(color)
                                             .line_height(Some(line_height)),
@@ -700,8 +784,13 @@ impl App {
                                     let response = ui.add(label);
                                     if matches!(block.state, BlockUiState::Error) {
                                         paint_dotted_underline(ui, response.rect, p.muted);
-                                    }
-                                    if response.clicked() {
+                                        let hovered = response.clone().on_hover_text(
+                                            self.t("这一段翻译失败", "This block failed to translate"),
+                                        );
+                                        if hovered.clicked() {
+                                            clicked_block = Some(index);
+                                        }
+                                    } else if response.clicked() {
                                         clicked_block = Some(index);
                                     }
                                     raw_blocks.push((response.rect.top(), response.rect.bottom()));
@@ -729,8 +818,9 @@ impl App {
             });
 
         if let Some(index) = clicked_block {
-            if let Some(top) = self.sync.editor_blocks.get(index).map(|pair| pair.0) {
-                self.sync.pending_editor = Some(top.max(0.0));
+            if let Some(block) = self.panel_blocks.get(index) {
+                self.pending_jump_line = Some(block.line);
+                self.pending_focus_editor = true;
                 ctx.request_repaint();
             }
         }
@@ -742,6 +832,7 @@ impl App {
             return;
         };
         let font_size = self.font_size;
+        let zh = self.lang == Lang::Zh;
         let old_cursor_index = self.cursor_index;
         let mut caret_activity = self.caret_activity;
         let blocks_meta: Vec<(usize, usize)> = self
@@ -749,6 +840,15 @@ impl App {
             .iter()
             .map(|block| (block.char_start, block.char_end))
             .collect();
+        let mut find_open = self.find_open;
+        let mut find_query = self.find_query.clone();
+        let mut find_focus = self.find_focus;
+        self.find_focus = false;
+        let mut find_jump = self.find_jump.take();
+        let mut find_current = self.find_current;
+        let mut pending_jump_line = self.pending_jump_line.take();
+        let mut pending_focus_editor = self.pending_focus_editor;
+        self.pending_focus_editor = false;
         let raw_screen: Vec<(f32, f32)>;
         let edit_changed: bool;
         let cursor_index: usize;
@@ -758,12 +858,14 @@ impl App {
 
         {
             let Some(tab) = self.tabs.get_mut(active) else { return };
+            let editor_id = egui::Id::new(("yiji_editor", tab.id));
             let mut edit_response = None;
             let mut scroll_offset_value = 0.0f32;
             let mut scroll_max_value = 0.0f32;
             let mut inner_top_value = 0.0f32;
-            let mut cursor_value = 0usize;
+            let mut cursor_value = old_cursor_index;
             let mut screen_values: Vec<(f32, f32)> = Vec::new();
+            let line_height = font_size * 1.78;
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::new()
@@ -771,10 +873,166 @@ impl App {
                         .inner_margin(Margin::ZERO),
                 )
                 .show(ctx, |ui| {
+                    // CodeMirror-style search panel inside the editor pane.
+                    if find_open {
+                        let mut query_changed = false;
+                        let matches_now = find_matches(&tab.content, &find_query);
+                        egui::TopBottomPanel::top("editor_find_bar")
+                            .exact_height(38.0)
+                            .frame(
+                                egui::Frame::new()
+                                    .fill(p.tabbar_bg)
+                                    .inner_margin(Margin::symmetric(10, 6)),
+                            )
+                            .show_separator_line(false)
+                            .show_inside(ui, |ui| {
+                                ui.painter().hline(
+                                    ui.max_rect().x_range(),
+                                    ui.max_rect().bottom() - 0.5,
+                                    Stroke::new(1.0, p.border),
+                                );
+                                ui.horizontal_centered(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                                    let input_id = egui::Id::new("find_query_input");
+                                    let mut layouter = |ui: &Ui, text: &str, wrap_width: f32| {
+                                        theme::layout_text(
+                                            ui,
+                                            text,
+                                            wrap_width,
+                                            FontId::proportional(12.0),
+                                            p.fg,
+                                            12.0 * 1.4,
+                                        )
+                                    };
+                                    let resp = theme::input_frame(ui, |ui| {
+                                        ui.set_width(220.0);
+                                        ui.add(
+                                            TextEdit::singleline(&mut find_query)
+                                                .id(input_id)
+                                                .frame(false)
+                                                .margin(Margin::ZERO)
+                                                .font(FontId::proportional(12.0))
+                                                .text_color(p.fg)
+                                                .hint_text(RichText::new(if zh { "查找" } else { "Find" }).size(12.0).color(p.muted))
+                                                .desired_width(f32::INFINITY)
+                                                .layouter(&mut layouter),
+                                        )
+                                    });
+                                    let input_resp = resp.inner;
+                                    if find_focus {
+                                        input_resp.request_focus();
+                                        find_focus = false;
+                                    }
+                                    if input_resp.changed() {
+                                        query_changed = true;
+                                    }
+                                    let count_text = if find_query.is_empty() {
+                                        String::new()
+                                    } else if matches_now.is_empty() {
+                                        if zh { "无结果".into() } else { "No results".into() }
+                                    } else {
+                                        format!("{}/{}", find_current.min(matches_now.len().saturating_sub(1)) + 1, matches_now.len())
+                                    };
+                                    if !count_text.is_empty() {
+                                        ui.label(RichText::new(count_text).size(11.5).color(p.muted));
+                                    }
+                                    if theme::button(ui, "find_prev", "↑", theme::ButtonKind::Header, false)
+                                        .on_hover_text(if zh { "上一个" } else { "Previous" })
+                                        .clicked()
+                                    {
+                                        find_jump = Some(-1);
+                                    }
+                                    if theme::button(ui, "find_next", "↓", theme::ButtonKind::Header, false)
+                                        .on_hover_text(if zh { "下一个" } else { "Next" })
+                                        .clicked()
+                                    {
+                                        find_jump = Some(1);
+                                    }
+                                    if theme::button(ui, "find_close", "×", theme::ButtonKind::Header, false)
+                                        .on_hover_text(if zh { "关闭" } else { "Close" })
+                                        .clicked()
+                                    {
+                                        find_open = false;
+                                        pending_focus_editor = true;
+                                    }
+                                    let (esc, enter, shift_enter) = ui.input(|i| {
+                                        (
+                                            i.key_pressed(egui::Key::Escape),
+                                            i.key_pressed(egui::Key::Enter),
+                                            i.modifiers.shift,
+                                        )
+                                    });
+                                    let input_focused = input_resp.has_focus() || ui.memory(|m| m.focused() == Some(input_id));
+                                    if esc && input_focused {
+                                        find_open = false;
+                                        pending_focus_editor = true;
+                                    } else if enter && input_focused {
+                                        find_jump = Some(if shift_enter { -1 } else { 1 });
+                                    }
+                                });
+                            });
+                        if query_changed {
+                            find_current = usize::MAX;
+                            find_jump = Some(1);
+                        }
+                    }
+
+                    let query = if find_open { find_query.as_str() } else { "" };
+                    let matches = find_matches(&tab.content, query);
+                    let editor_state = egui::TextEdit::load_state(ui.ctx(), editor_id);
+                    let mut scroll_request: Option<f32> = pending_editor;
+                    let mut apply_selection: Option<(usize, usize, bool)> = None;
+                    if let Some(line) = pending_jump_line.take() {
+                        let start_char = line_start_char(&tab.content, line);
+                        apply_selection = Some((start_char, start_char, true));
+                        let approximated = ((line.saturating_sub(1) as f32) * line_height + 26.0 - 80.0).max(0.0);
+                        scroll_request = Some(approximated);
+                        find_current = usize::MAX;
+                    }
+                    if find_open {
+                        if let Some(dir) = find_jump.take() {
+                            if !matches.is_empty() {
+                                let len = matches.len();
+                                let next = if find_current == usize::MAX || find_current >= len {
+                                    if dir > 0 { 0 } else { len - 1 }
+                                } else {
+                                    ((find_current as i32 + dir).rem_euclid(len as i32)) as usize
+                                };
+                                find_current = next;
+                                let (bs, be) = matches[next];
+                                apply_selection = Some((
+                                    char_index_at_byte(&tab.content, bs),
+                                    char_index_at_byte(&tab.content, be),
+                                    false,
+                                ));
+                                let before = &tab.content[..bs];
+                                let physical_line = before.matches('\n').count();
+                                let approximated = (physical_line as f32 * line_height + 26.0 - 80.0).max(0.0);
+                                scroll_request = Some(approximated);
+                            } else {
+                                find_current = 0;
+                            }
+                        }
+                    }
+                    if let Some((start, end, focus_editor)) = apply_selection {
+                        let mut state = editor_state.unwrap_or_default();
+                        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(start),
+                            egui::text::CCursor::new(end),
+                        )));
+                        state.store(ui.ctx(), editor_id);
+                        cursor_value = end;
+                        if focus_editor {
+                            pending_focus_editor = true;
+                        }
+                    }
+                    let focus_editor_after_show = pending_focus_editor;
+                    pending_focus_editor = false;
+
                     let mut scroll = ScrollArea::vertical()
                         .id_salt(("editor_scroll", tab.id))
                         .auto_shrink([false, false]);
-                    if let Some(offset) = pending_editor {
+                    if let Some(offset) = scroll_request {
                         scroll = scroll.vertical_scroll_offset(offset);
                     }
                     let out = scroll.show(ui, |ui| {
@@ -787,22 +1045,37 @@ impl App {
                             })
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width().max(120.0));
+                                let highlight_ranges: &[(usize, usize)] = if matches.is_empty() { &[] } else { &matches };
                                 let mut layouter =
                                     |ui: &Ui, text: &str, wrap_width: f32| -> std::sync::Arc<egui::Galley> {
-                                        theme::layout_text(
-                                            ui,
-                                            text,
-                                            wrap_width,
-                                            FontId::proportional(font_size),
-                                            ui.visuals().text_color(),
-                                            font_size * 1.78,
-                                        )
+                                        if highlight_ranges.is_empty() {
+                                            theme::layout_text(
+                                                ui,
+                                                text,
+                                                wrap_width,
+                                                FontId::proportional(font_size),
+                                                ui.visuals().text_color(),
+                                                line_height,
+                                            )
+                                        } else {
+                                            theme::layout_text_ranges(
+                                                ui,
+                                                text,
+                                                wrap_width,
+                                                FontId::proportional(font_size),
+                                                ui.visuals().text_color(),
+                                                line_height,
+                                                highlight_ranges,
+                                                p.match_bg,
+                                            )
+                                        }
                                     };
                                 // The built-in egui caret expands the row rect by 1.5px on
                                 // each side. CodeMirror's caret is exactly the line box
                                 // height (font-size * 1.78), 2px wide in the accent color.
                                 ui.visuals_mut().text_cursor.stroke = egui::Stroke::NONE;
                                 let output = TextEdit::multiline(&mut tab.content)
+                                    .id(editor_id)
                                     .font(FontId::proportional(font_size))
                                     .desired_width(f32::INFINITY)
                                     .frame(false)
@@ -810,6 +1083,9 @@ impl App {
                                     .layouter(&mut layouter)
                                     .lock_focus(true)
                                     .show(ui);
+                                if focus_editor_after_show {
+                                    output.response.request_focus();
+                                }
                                 let has_focus = output.response.has_focus();
                                 let now = ui.ctx().input(|i| i.time);
                                 let viewport_focused = ui.ctx().input(|i| i.focused);
@@ -903,16 +1179,21 @@ impl App {
             inner_top = inner_top_value;
             cursor_index = cursor_value;
             raw_screen = screen_values;
+            tab.scroll_offset = editor_offset;
+            tab.cursor = cursor_index;
             if edit_changed {
                 tab.dirty = true;
                 let panel_visible = self.panel_visible;
-                if panel_visible {
+                if panel_visible && !find_open {
                     self.retranslate_at = Some(Instant::now() + Duration::from_millis(1200));
                 }
                 self.mark_session_changed();
             }
         }
 
+        self.find_open = find_open;
+        self.find_query = find_query;
+        self.find_current = find_current;
         self.frame_editor_offset = editor_offset;
         self.editor_max = editor_max;
         self.cursor_index = cursor_index;
@@ -935,18 +1216,18 @@ impl App {
     pub fn status_bar(&mut self, ctx: &egui::Context) {
         let Some(tab) = self.active_tab() else { return };
         let p = theme::palette_ctx(ctx);
-        let char_count = tab.content.chars().count();
-        let cursor = self.cursor_index.min(char_count);
+        let char_count = tab.content.encode_utf16().count();
+        let total_chars = tab.content.chars().count();
+        let cursor = self.cursor_index.min(total_chars);
         let before = &tab.content;
         let mut line = 1usize;
         let mut col = 1usize;
-        for (count, ch) in before.chars().take(cursor).enumerate() {
-            let _ = count;
+        for ch in before.chars().take(cursor) {
             if ch == '\n' {
                 line += 1;
                 col = 1;
             } else {
-                col += 1;
+                col += ch.len_utf16();
             }
         }
         let saved_text = if tab.dirty {
@@ -959,7 +1240,7 @@ impl App {
         let line_label = if zh {
             format!("行 {line}, 列 {col}")
         } else {
-            format!("Line {line}, Col {col}")
+            format!("Ln {line}, Col {col}")
         };
         let count_label = if zh {
             format!("{char_count} 字")
@@ -1026,25 +1307,24 @@ impl App {
         if !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
-        if self.closing {
+        if self.allow_close {
             self.save_session_now();
+            self.session_save_at = None;
             return;
         }
-        let dirty = self
+        // Keep the window alive until every dirty tab has been handled.
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        if self.closing {
+            return;
+        }
+        self.closing = true;
+        self.cancel_translation();
+        self.close_queue = self
             .tabs
             .iter()
-            .find(|tab| tab.dirty)
-            .map(|tab| (tab.id, tab.name.clone()));
-        if let Some((id, name)) = dirty {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.confirm = Some(ConfirmState {
-                tab_id: Some(id),
-                name,
-                action: PendingClose::Quit,
-            });
-        } else {
-            self.closing = true;
-            self.save_session_now();
-        }
+            .filter(|tab| tab.dirty)
+            .map(|tab| tab.id)
+            .collect();
+        self.advance_quit(ctx);
     }
 }

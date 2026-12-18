@@ -2,7 +2,7 @@ use crate::storage::{AuditEntry, AuditLog, BlockCache, Config, GlossaryEntry, no
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc::{self, Receiver, Sender}};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -178,20 +178,43 @@ pub fn build_system_prompt(config: &Config, block_text: &str) -> String {
 }
 
 pub fn cache_key(block_text: &str, config: &Config) -> String {
-    let payload = serde_json::json!({
-        "v": "v2",
-        "text": block_text,
-        "source": config.source_lang,
-        "target": config.target_lang,
-        "style": config.style_preset,
-        "custom": config.custom_style,
-        "extra": config.extra_instructions,
-        "system": config.system_prompt,
-        "model": config.model,
-        "glossary": config.glossary,
-    });
+    #[derive(serde::Serialize)]
+    struct Glossary<'a> {
+        from: &'a str,
+        to: &'a str,
+    }
+    #[derive(serde::Serialize)]
+    struct Payload<'a> {
+        v: &'static str,
+        text: &'a str,
+        source: &'a str,
+        target: &'a str,
+        style: &'a str,
+        custom: &'a str,
+        extra: &'a str,
+        system: &'a str,
+        model: &'a str,
+        glossary: Vec<Glossary<'a>>,
+    }
+    let payload = Payload {
+        v: "v2",
+        text: block_text,
+        source: &config.source_lang,
+        target: &config.target_lang,
+        style: &config.style_preset,
+        custom: &config.custom_style,
+        extra: &config.extra_instructions,
+        system: &config.system_prompt,
+        model: &config.model,
+        glossary: config
+            .glossary
+            .iter()
+            .map(|entry| Glossary { from: &entry.from, to: &entry.to })
+            .collect(),
+    };
+    let json = serde_json::to_string(&payload).unwrap_or_default();
     let mut hasher = Sha256::new();
-    hasher.update(payload.to_string().as_bytes());
+    hasher.update(json.as_bytes());
     hex::encode(hasher.finalize())
 }
 
@@ -304,7 +327,12 @@ pub fn mask(input: &str) -> MaskResult {
         let mut out = String::with_capacity(text.len());
         while cursor < text.len() {
             let rest = &text[cursor..];
-            let relative = rest.find("https://").or_else(|| rest.find("http://"));
+            let relative = match (rest.find("https://"), rest.find("http://")) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
             let Some(rel) = relative else {
                 out.push_str(rest);
                 break;
@@ -339,7 +367,8 @@ pub fn mask(input: &str) -> MaskResult {
         while let Some(open) = find_next(&text, cursor, "<") {
             let bytes = text.as_bytes();
             let next = bytes.get(open + 1).copied();
-            let is_tag = matches!(next, Some(b'/')) || next.map(|b| b.is_ascii_alphabetic()).unwrap_or(false);
+            let after_slash = if matches!(next, Some(b'/')) { bytes.get(open + 2).copied() } else { next };
+            let is_tag = after_slash.map(|b| b.is_ascii_alphabetic()).unwrap_or(false);
             if is_tag {
                 if let Some(close) = find_before_newline(&text, open + 1, '>') {
                     out.push_str(&text[cursor..open]);
@@ -361,35 +390,45 @@ pub fn mask(input: &str) -> MaskResult {
     MaskResult { text, values }
 }
 
-fn placeholder_sequence(text: &str) -> Vec<usize> {
-    let mut result = Vec::new();
-    let mut chars = text.char_indices().peekable();
-    while let Some((idx, ch)) = chars.next() {
+fn find_placeholder(text: &str, from: usize) -> Option<(usize, usize, String)> {
+    let mut cursor = from;
+    while cursor < text.len() {
+        let ch = text[cursor..].chars().next()?;
         if ch != '⟦' {
+            cursor += ch.len_utf8();
             continue;
         }
-        let start = idx + ch.len_utf8();
-        let mut end = start;
+        let digits_start = cursor + ch.len_utf8();
+        let mut end = digits_start;
         let mut digits = String::new();
         let mut closed = false;
-        for (offset, next) in chars.by_ref() {
+        while end < text.len() {
+            let next = text[end..].chars().next()?;
             if next == '⟧' {
-                end = offset;
                 closed = true;
                 break;
             }
-            if next.is_ascii_digit() && digits.len() < 6 {
+            if next.is_ascii_digit() {
                 digits.push(next);
+                end += next.len_utf8();
             } else {
                 break;
             }
         }
         if closed && !digits.is_empty() {
-            let _ = end;
-            if let Ok(index) = digits.parse::<usize>() {
-                result.push(index);
-            }
+            return Some((cursor, end + '⟧'.len_utf8(), digits));
         }
+        cursor = digits_start;
+    }
+    None
+}
+
+fn placeholder_sequence(text: &str) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut cursor = 0usize;
+    while let Some((_, end, digits)) = find_placeholder(text, cursor) {
+        result.push(digits);
+        cursor = end;
     }
     result
 }
@@ -400,72 +439,46 @@ pub fn placeholders_intact(masked: &str, translated: &str) -> bool {
 
 pub fn restore(text: &str, values: &[String]) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.char_indices().peekable();
-    while let Some((_, ch)) = chars.next() {
-        if ch != '⟦' {
-            out.push(ch);
-            continue;
-        }
-        let mut digits = String::new();
-        let mut closed = false;
-        for (_, next) in chars.by_ref() {
-            if next == '⟧' {
-                closed = true;
-                break;
-            }
-            if next.is_ascii_digit() {
-                digits.push(next);
-            } else {
-                out.push(ch);
-                out.push_str(&digits);
-                out.push(next);
-                digits.clear();
-                closed = false;
-                break;
-            }
-        }
-        if closed && !digits.is_empty() {
+    let mut cursor = 0usize;
+    while cursor < text.len() {
+        if let Some((start, end, digits)) = find_placeholder(text, cursor) {
+            out.push_str(&text[cursor..start]);
             match digits.parse::<usize>().ok().and_then(|i| values.get(i)) {
                 Some(value) => out.push_str(value),
-                None => {
-                    out.push('⟦');
-                    out.push_str(&digits);
-                    out.push('⟧');
-                }
+                None => out.push_str(&text[start..end]),
             }
-        } else if !digits.is_empty() {
-            out.push('⟦');
-            out.push_str(&digits);
+            cursor = end;
+        } else {
+            out.push_str(&text[cursor..]);
+            break;
         }
     }
     out
 }
 
-fn classify_error(message: &str) -> &'static str {
-    if message.contains("HTTP 401") || message.contains("HTTP 403") {
-        "auth"
-    } else if message.contains("HTTP 429") {
-        "rate"
-    } else if message.contains("HTTP 5") {
-        "server"
-    } else if message.contains("error sending request")
-        || message.contains("timed out")
-        || message.contains("connection")
-        || message.contains("network")
-    {
-        "network"
-    } else if message.contains("PLACEHOLDERS") {
-        "placeholders"
-    } else if message == "EMPTY" {
-        "empty"
-    } else {
-        "unknown"
+fn classify_error(failure: &StreamFailure) -> &'static str {
+    match failure.status {
+        Some(401 | 403) => "auth",
+        Some(429) => "rate",
+        Some(500..=599) => "server",
+        _ if failure.network => "network",
+        _ if failure.message.starts_with("PLACEHOLDERS") => "placeholders",
+        _ if failure.message == "EMPTY" => "empty",
+        _ => "unknown",
     }
 }
 
 fn host_of(base_url: &str) -> String {
-    let without_scheme = base_url.split("://").nth(1).unwrap_or(base_url);
-    without_scheme.split('/').next().unwrap_or(base_url).to_string()
+    let without_scheme = base_url.split_once("://").map(|(_, rest)| rest).unwrap_or(base_url);
+    let authority = without_scheme
+        .split(|c| matches!(c, '/' | '?' | '#'))
+        .next()
+        .unwrap_or("");
+    authority.rsplit_once('@').map(|(_, host)| host).unwrap_or(authority).to_string()
+}
+
+fn utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
 }
 
 fn endpoint(base_url: &str) -> String {
@@ -560,9 +573,14 @@ fn audit_entry(
     response: &str,
     usage: Option<TokenUsage>,
 ) -> AuditEntry {
+    static NEXT_AUDIT_ID: AtomicU64 = AtomicU64::new(1);
     let usage = usage.unwrap_or_else(|| estimate_usage(system, user, response));
     AuditEntry {
-        id: format!("{}-{}", now_ms(), (started.elapsed().as_nanos() % 1_000_000) as u64),
+        id: format!(
+            "{}-{}",
+            now_ms(),
+            NEXT_AUDIT_ID.fetch_add(1, Ordering::SeqCst)
+        ),
         ts: now_ms(),
         status: status.to_string(),
         code: code.map(|s| s.to_string()),
@@ -596,6 +614,8 @@ fn sleep_cancellable(ms: u64, cancel: &AtomicBool) {
 struct StreamFailure {
     message: String,
     raw: String,
+    status: Option<u16>,
+    network: bool,
 }
 
 struct StreamSuccess {
@@ -613,30 +633,40 @@ fn stream_once(
     doc_id: u64,
     block_id: &str,
     cancel: &AtomicBool,
+    include_usage: bool,
 ) -> Result<StreamSuccess, StreamFailure> {
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "model": config.model,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
         ],
         "stream": true,
-        "stream_options": {"include_usage": true},
         "temperature": config.temperature,
     });
+    if include_usage {
+        body["stream_options"] = serde_json::json!({"include_usage": true});
+    }
     let response = client
         .post(endpoint(&config.base_url))
         .header("Authorization", format!("Bearer {api_key}"))
         .header("Content-Type", "application/json")
         .json(&body)
         .send()
-        .map_err(|e| StreamFailure { message: e.to_string(), raw: String::new() })?;
+        .map_err(|e| StreamFailure {
+            message: e.to_string(),
+            raw: String::new(),
+            status: None,
+            network: true,
+        })?;
     let status = response.status();
     if !status.is_success() {
         let text = response.text().unwrap_or_default();
         return Err(StreamFailure {
             message: format!("HTTP {}: {}", status.as_u16(), text.chars().take(300).collect::<String>()),
-            raw: text,
+            raw: String::new(),
+            status: Some(status.as_u16()),
+            network: false,
         });
     }
 
@@ -646,12 +676,19 @@ fn stream_once(
     let mut line = String::new();
     loop {
         if cancel.load(Ordering::SeqCst) {
-            return Err(StreamFailure { message: "aborted".into(), raw });
+            return Err(StreamFailure {
+                message: "aborted".into(),
+                raw,
+                status: None,
+                network: false,
+            });
         }
         line.clear();
         let read = reader.read_line(&mut line).map_err(|e| StreamFailure {
             message: e.to_string(),
-            raw: raw.clone(),
+            raw: String::new(),
+            status: None,
+            network: true,
         })?;
         if read == 0 {
             break;
@@ -669,7 +706,12 @@ fn stream_once(
             Err(_) => continue,
         };
         if let Some(message) = parsed["error"]["message"].as_str() {
-            return Err(StreamFailure { message: message.to_string(), raw });
+            return Err(StreamFailure {
+                message: message.to_string(),
+                raw,
+                status: None,
+                network: false,
+            });
         }
         if let Some(found) = extract_usage(&parsed) {
             usage = Some(found);
@@ -702,9 +744,39 @@ fn process_block(
     cancel: &AtomicBool,
     errors: &AtomicUsize,
 ) {
+    const PLACEHOLDER_RULE: &str = "\n6. Your previous attempt lost or reordered ⟦n⟧ placeholders. Copy every placeholder exactly, in its original position.";
     let masked = mask(&block.text);
     let base_system = build_system_prompt(config, &block.text);
-    let mut extra_rule = String::new();
+    let mut extra_rules = String::new();
+
+    let stream_with_fallback = |system: &str, include_usage: bool| {
+        match stream_once(
+            client,
+            config,
+            api_key,
+            system,
+            &masked.text,
+            tx,
+            doc_id,
+            &block.id,
+            cancel,
+            include_usage,
+        ) {
+            Err(failure) if include_usage && matches!(failure.status, Some(400 | 422)) => stream_once(
+                client,
+                config,
+                api_key,
+                system,
+                &masked.text,
+                tx,
+                doc_id,
+                &block.id,
+                cancel,
+                false,
+            ),
+            other => other,
+        }
+    };
 
     for attempt in 0..3u32 {
         if cancel.load(Ordering::SeqCst) {
@@ -717,36 +789,50 @@ fn process_block(
             text: None,
             code: None,
         });
-        let system = if extra_rule.is_empty() {
-            base_system.clone()
-        } else {
-            format!("{base_system}\n{extra_rule}")
-        };
+        if attempt > 0 {
+            sleep_cancellable(500 * attempt as u64, cancel);
+            if cancel.load(Ordering::SeqCst) {
+                return;
+            }
+        }
+        let system = format!("{base_system}{extra_rules}");
         let started = Instant::now();
-        match stream_once(
-            client,
-            config,
-            api_key,
-            &system,
-            &masked.text,
-            tx,
-            doc_id,
-            &block.id,
-            cancel,
-        ) {
+        match stream_with_fallback(&system, true) {
             Ok(success) => {
                 if cancel.load(Ordering::SeqCst) {
                     return;
                 }
                 let raw = success.raw;
-                let valid = !raw.trim().is_empty() && placeholders_intact(&masked.text, &raw);
-                let code = if raw.trim().is_empty() {
-                    Some("empty")
-                } else if !valid {
-                    Some("placeholders")
-                } else {
-                    None
-                };
+                let chars = utf16_len(&masked.text);
+                if raw.trim().is_empty() {
+                    if let Ok(mut log) = audit.lock() {
+                        log.record(audit_entry(
+                            "error",
+                            Some("empty"),
+                            config,
+                            &block,
+                            doc_id,
+                            attempt + 1,
+                            started,
+                            chars,
+                            &system,
+                            &masked.text,
+                            &raw,
+                            success.usage,
+                        ));
+                    }
+                    errors.fetch_add(1, Ordering::SeqCst);
+                    let _ = tx.send(TranslateEvent::Block {
+                        doc_id,
+                        id: block.id.clone(),
+                        phase: BlockPhase::Error,
+                        text: None,
+                        code: Some("empty".into()),
+                    });
+                    return;
+                }
+                let valid = placeholders_intact(&masked.text, &raw);
+                let code = if valid { None } else { Some("placeholders") };
                 if let Ok(mut log) = audit.lock() {
                     log.record(audit_entry(
                         if valid { "ok" } else { "error" },
@@ -756,7 +842,7 @@ fn process_block(
                         doc_id,
                         attempt + 1,
                         started,
-                        masked.text.len(),
+                        chars,
                         &system,
                         &masked.text,
                         &raw,
@@ -766,8 +852,21 @@ fn process_block(
                 if valid {
                     let final_text = restore(&raw, &masked.values).trim().to_string();
                     if final_text.is_empty() {
-                        if attempt < 2 {
-                            continue;
+                        if let Ok(mut log) = audit.lock() {
+                            log.record(audit_entry(
+                                "error",
+                                Some("empty"),
+                                config,
+                                &block,
+                                doc_id,
+                                attempt + 1,
+                                started,
+                                chars,
+                                &system,
+                                &masked.text,
+                                &raw,
+                                None,
+                            ));
                         }
                         errors.fetch_add(1, Ordering::SeqCst);
                         let _ = tx.send(TranslateEvent::Block {
@@ -791,7 +890,7 @@ fn process_block(
                     });
                     return;
                 }
-                extra_rule = "6. Your previous attempt lost or reordered ⟦n⟧ placeholders. Copy every placeholder exactly, in its original position.".to_string();
+                extra_rules.push_str(PLACEHOLDER_RULE);
                 if attempt == 2 {
                     errors.fetch_add(1, Ordering::SeqCst);
                     let _ = tx.send(TranslateEvent::Block {
@@ -799,7 +898,7 @@ fn process_block(
                         id: block.id.clone(),
                         phase: BlockPhase::Error,
                         text: None,
-                        code: code.map(|c| c.to_string()),
+                        code: Some("placeholders".into()),
                     });
                     return;
                 }
@@ -808,7 +907,7 @@ fn process_block(
                 if cancel.load(Ordering::SeqCst) {
                     return;
                 }
-                let code = classify_error(&failure.message);
+                let code = classify_error(&failure);
                 if let Ok(mut log) = audit.lock() {
                     log.record(audit_entry(
                         "error",
@@ -818,7 +917,7 @@ fn process_block(
                         doc_id,
                         attempt + 1,
                         started,
-                        masked.text.len(),
+                        utf16_len(&masked.text),
                         &system,
                         &masked.text,
                         &failure.raw,
@@ -856,6 +955,14 @@ pub fn spawn_translation(
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_worker = cancel.clone();
+    if api_key.trim().is_empty() {
+        let _ = tx.send(TranslateEvent::Complete {
+            doc_id,
+            cancelled: false,
+            errors: 0,
+        });
+        return (rx, cancel);
+    }
 
     let blocks = split_paragraphs(&text);
     let plan: Vec<PlanBlock> = blocks
@@ -878,14 +985,6 @@ pub fn spawn_translation(
     let _ = tx.send(TranslateEvent::Plan { doc_id, blocks: plan, total });
 
     thread::spawn(move || {
-        if api_key.trim().is_empty() {
-            let _ = tx.send(TranslateEvent::Complete {
-                doc_id,
-                cancelled: false,
-                errors: 0,
-            });
-            return;
-        }
         for block in &blocks {
             if !block.translatable || !needs_translation(&block.text, &config.target_lang) {
                 let _ = tx.send(TranslateEvent::Block {
@@ -903,6 +1002,13 @@ pub fn spawn_translation(
             let key = cache_key(&block.text, &config);
             let hit = cache.lock().ok().and_then(|c| c.get(&key));
             if let Some(value) = hit {
+                let _ = tx.send(TranslateEvent::Block {
+                    doc_id,
+                    id: block.id.clone(),
+                    phase: BlockPhase::Start,
+                    text: None,
+                    code: None,
+                });
                 let _ = tx.send(TranslateEvent::Block {
                     doc_id,
                     id: block.id.clone(),

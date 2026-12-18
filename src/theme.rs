@@ -16,6 +16,7 @@ pub struct Palette {
     pub tab_active_bg: Color32,
     pub accent: Color32,
     pub selection: Color32,
+    pub match_bg: Color32,
     pub toast_bg: Color32,
     pub success: Color32,
     pub danger: Color32,
@@ -33,6 +34,7 @@ impl Palette {
             tab_active_bg: Color32::from_rgb(0xff, 0xff, 0xff),
             accent: Color32::from_rgb(0x2f, 0x6f, 0xeb),
             selection: Color32::from_rgb(0xcf, 0xe0, 0xff),
+            match_bg: Color32::from_rgb(0xff, 0xe9, 0xa6),
             toast_bg: Color32::from_rgb(0x2b, 0x2b, 0x2e),
             success: Color32::from_rgb(0x22, 0xa0, 0x6b),
             danger: Color32::from_rgb(0xd1, 0x43, 0x43),
@@ -50,6 +52,7 @@ impl Palette {
             tab_active_bg: Color32::from_rgb(0x1e, 0x1e, 0x20),
             accent: Color32::from_rgb(0x6e, 0xa0, 0xff),
             selection: Color32::from_rgb(0x2c, 0x4a, 0x7a),
+            match_bg: Color32::from_rgb(0x5a, 0x4a, 0x1a),
             toast_bg: Color32::from_rgb(0x3a, 0x3a, 0x3f),
             success: Color32::from_rgb(0x22, 0xa0, 0x6b),
             danger: Color32::from_rgb(0xd1, 0x43, 0x43),
@@ -75,7 +78,10 @@ pub fn palette_ctx(ctx: &egui::Context) -> Palette {
 
 /// Install the original app palette and typography for both OS themes.
 pub fn install(ctx: &egui::Context) {
-    ctx.options_mut(|o| o.fallback_theme = Theme::Light);
+    ctx.options_mut(|o| {
+        o.fallback_theme = Theme::Light;
+        o.zoom_with_keyboard = false;
+    });
     let preference = match std::env::var("YIJI_THEME").ok().as_deref() {
         Some("dark") => ThemePreference::Dark,
         Some("light") => ThemePreference::Light,
@@ -168,6 +174,68 @@ pub fn layout_text(
     let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, wrap_width);
     for section in &mut job.sections {
         section.format.line_height = Some(line_height);
+    }
+    ui.fonts(|f| f.layout_job(job))
+}
+
+pub fn layout_text_ranges(
+    ui: &Ui,
+    text: &str,
+    wrap_width: f32,
+    font: FontId,
+    color: Color32,
+    line_height: f32,
+    ranges: &[(usize, usize)],
+    bg: Color32,
+) -> Arc<Galley> {
+    let mut job = egui::text::LayoutJob {
+        text: text.to_owned(),
+        wrap: egui::text::TextWrapping {
+            max_width: wrap_width,
+            ..Default::default()
+        },
+        break_on_newline: true,
+        ..Default::default()
+    };
+    let base = egui::TextFormat {
+        font_id: font.clone(),
+        color,
+        line_height: Some(line_height),
+        ..Default::default()
+    };
+    let mut pos = 0usize;
+    for &(start, end) in ranges {
+        if start > pos {
+            job.sections.push(egui::text::LayoutSection {
+                leading_space: 0.0,
+                byte_range: pos..start,
+                format: base.clone(),
+            });
+        }
+        if end > start {
+            let mut fmt = base.clone();
+            fmt.background = bg;
+            job.sections.push(egui::text::LayoutSection {
+                leading_space: 0.0,
+                byte_range: start.max(pos)..end,
+                format: fmt,
+            });
+        }
+        pos = end.max(pos);
+    }
+    if pos < text.len() {
+        job.sections.push(egui::text::LayoutSection {
+            leading_space: 0.0,
+            byte_range: pos..text.len(),
+            format: base.clone(),
+        });
+    }
+    if job.sections.is_empty() {
+        job.sections.push(egui::text::LayoutSection {
+            leading_space: 0.0,
+            byte_range: 0..0,
+            format: base,
+        });
     }
     ui.fonts(|f| f.layout_job(job))
 }
@@ -304,7 +372,7 @@ pub fn menu_item(
     width: f32,
 ) -> Response {
     let p = palette(ui);
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
     let hovered = response.hovered();
     if ui.is_rect_visible(rect) {
         if hovered {

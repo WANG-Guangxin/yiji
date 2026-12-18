@@ -14,7 +14,7 @@ Yiji is a notepad first: it opens a file, it lets you type, it saves. No note li
 
 ## Features
 
-- **A real notepad** — tabs, open/save `.md` and `.txt`, font zoom, drag-and-drop files, CLI file argument, session restore, UTF-8 with the original line endings preserved.
+- **A real notepad** — tabs, native OS open/save dialogs with multi-select and file-type filters, find bar (`Ctrl+F`), undo/redo, font zoom, drag-and-drop files, CLI file argument, session and window state restore, UTF-8 with the original line endings preserved.
 - **Paragraph-level translation** — the document is split at blank lines and every paragraph is its own request. Fenced code, inline code, link and image URLs, bare URLs and HTML tags are swapped for `⟦n⟧` placeholders before the request and restored afterwards, so the model never sees them and cannot break them.
 - **Streaming and incremental** — blocks stream into the pane as they arrive, with concurrency and retries. Every block is cached by a hash of its text *and* the settings; editing one paragraph only re-requests that paragraph. Edits trigger an automatic re-translation after a short pause.
 - **Bring your own model** — any OpenAI-compatible `/chat/completions` endpoint: OpenAI, DeepSeek, Moonshot, a local Ollama or vLLM, or your own gateway. Conversation requests and responses are recorded locally in the AI audit log.
@@ -45,7 +45,7 @@ Prebuilt archives are attached to [Releases](../../releases) by GitHub Actions. 
 4. **API Key** — stored in a local key file with owner-only permissions (`0600`).
 5. Pick a target language and a style, optionally add instructions and a glossary.
 
-Changing any of these invalidates the cache, so press **Translate again / 重新翻译** (`Ctrl+Shift+R`) to refresh the pane. Nothing is retranslated behind your back when settings change.
+Saving settings retranslates the pane when it is visible; you can also press **Translate again / 重新翻译** (`Ctrl+Shift+R`) at any time.
 
 ## Shortcuts
 
@@ -79,9 +79,9 @@ Because code and URLs never reach the model, it cannot mangle them. A paragraph 
 
 Only the text of the blocks you ask to translate is sent, and only to the endpoint you configured. There is no telemetry, no account, no update check. The audit log, cache, settings and key stay on your machine:
 
-- Linux: `~/.config/yiji`
-- Windows: `%APPDATA%\yiji`
-- macOS: `~/Library/Application Support/yiji`
+- Linux: `~/.config/org.wgxls.yiji`
+- Windows: `%APPDATA%\org.wgxls.yiji`
+- macOS: `~/Library/Application Support/org.wgxls.yiji`
 - Override with `YIJI_DATA_DIR`
 
 ## Build from source
@@ -122,8 +122,6 @@ The `CI` workflow builds and tests archives for Linux x86_64, Windows x64, macOS
 
 ## Known limitations
 
-- No OS-native file dialogs yet (uses an in-app path browser; drag-and-drop and CLI paths work).
-- Ctrl+F find bar is not implemented yet.
 - API key is stored as a local `0600` file, not in an OS keychain.
 - CI produces unsigned standalone archives, not signed installers/packages.
 - Only the OpenAI-compatible chat protocol is implemented.

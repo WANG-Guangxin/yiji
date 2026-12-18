@@ -1,11 +1,5 @@
 fn format_audit_time(ts: u64) -> String {
-    let secs = (ts / 1000) % 86_400;
-    format!(
-        "{:02}:{:02}:{:02}",
-        secs / 3600,
-        (secs % 3600) / 60,
-        secs % 60
-    )
+    storage::format_local_time(ts)
 }
 
 fn audit_section(ui: &mut Ui, title: &str, body: &str, p: theme::Palette) {
@@ -36,31 +30,11 @@ fn audit_section(ui: &mut Ui, title: &str, body: &str, p: theme::Palette) {
     ui.add_space(9.0);
 }
 
-fn dialog_list_row(
-    ui: &mut Ui,
-    _id_salt: impl std::hash::Hash,
-    label: &str,
-    p: theme::Palette,
-) -> egui::Response {
-    let width = ui.available_width().max(80.0);
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 26.0), Sense::click());
-    if ui.is_rect_visible(rect) {
-        if response.hovered() {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(5), p.tab_hover);
-        }
-        let galley = theme::elide(ui, label, FontId::proportional(13.0), p.fg, width - 12.0);
-        let pos = egui::pos2(rect.left() + 6.0, rect.center().y - galley.size().y / 2.0);
-        ui.painter().galley(pos, galley, p.fg);
-    }
-    response
-}
-
 impl App {
     pub fn open_audit(&mut self) {
         if let Ok(mut log) = self.audit.lock() {
             log.reload();
-            self.audit_entries = log.entries.clone();
+            self.audit_entries = log.recent_entries(200);
         }
         self.audit_selected = self.audit_entries.len().checked_sub(1);
         self.audit_open = true;
@@ -101,6 +75,8 @@ impl App {
         let scroll_h = (max_dialog_h - 44.0 - 18.0 - 16.0 - 18.0 - 32.0).max(120.0);
         let mut save = false;
         let mut cancel = false;
+        let mut focus_url = self.settings_focus_url;
+        self.settings_focus_url = false;
         let title = if zh { "设置" } else { "Settings" };
 
         let frame = egui::Frame::new()
@@ -132,9 +108,9 @@ impl App {
                         let label_color = p.muted;
                         let input_font = FontId::proportional(13.0);
 
-                        ui.label(RichText::new(if zh { "接口地址" } else { "Base URL" }).size(12.0).color(label_color));
+                        ui.label(RichText::new(if zh { "接口地址" } else { "Endpoint" }).size(12.0).color(label_color));
                         theme::input_frame(ui, |ui| {
-                            ui.add(
+                            let resp = ui.add(
                                 TextEdit::singleline(&mut self.settings_draft.base_url)
                                     .frame(false)
                                     .margin(Margin::ZERO)
@@ -142,6 +118,10 @@ impl App {
                                     .text_color(p.fg)
                                     .desired_width(f32::INFINITY),
                             );
+                            if focus_url {
+                                resp.request_focus();
+                                focus_url = false;
+                            }
                         });
                         ui.add_space(7.0);
 
@@ -164,7 +144,7 @@ impl App {
                         } else if zh {
                             "已保存，留空则不修改".to_string()
                         } else {
-                            "Saved; leave empty to keep".to_string()
+                            "Saved — leave empty to keep it".to_string()
                         };
                         theme::input_frame(ui, |ui| {
                             ui.add(
@@ -305,14 +285,8 @@ impl App {
                             });
                         });
                         if restore_prompt {
-                            self.settings_draft.system_prompt = DEFAULT_SYSTEM_PROMPT.to_string();
+                            self.settings_system_buf = DEFAULT_SYSTEM_PROMPT.to_string();
                         }
-                        let prompt = if self.settings_draft.system_prompt.trim().is_empty() {
-                            DEFAULT_SYSTEM_PROMPT.to_string()
-                        } else {
-                            self.settings_draft.system_prompt.clone()
-                        };
-                        let mut prompt_buf = prompt;
                         {
                             let mut layouter = |ui: &Ui, text: &str, wrap_width: f32| {
                                 theme::layout_text(
@@ -324,10 +298,10 @@ impl App {
                                     12.0 * 1.6,
                                 )
                             };
-                            let response = theme::input_frame(ui, |ui| {
+                            theme::input_frame(ui, |ui| {
                                 ui.add(
-                                    TextEdit::multiline(&mut prompt_buf)
-                                        .desired_rows(8)
+                                    TextEdit::multiline(&mut self.settings_system_buf)
+                                        .desired_rows(11)
                                         .desired_width(f32::INFINITY)
                                         .frame(false)
                                         .margin(Margin::ZERO)
@@ -336,9 +310,6 @@ impl App {
                                         .layouter(&mut layouter),
                                 )
                             });
-                            if response.inner.changed() {
-                                self.settings_draft.system_prompt = prompt_buf;
-                            }
                         }
                         ui.add_space(2.0);
                         ui.label(
@@ -356,7 +327,7 @@ impl App {
                             RichText::new(if zh {
                                 "术语表（每行：源 => 目标）"
                             } else {
-                                "Glossary (one line: source => target)"
+                                "Glossary (one per line: source => target)"
                             })
                             .size(12.0)
                             .color(label_color),
@@ -417,19 +388,11 @@ impl App {
 
         let should_close = modal.should_close();
         if save {
-            let mut glossary: Vec<GlossaryEntry> = Vec::new();
-            for line in self.settings_glossary.lines() {
-                if let Some((from, to)) = line.split_once("=>") {
-                    let from = from.trim();
-                    let to = to.trim();
-                    if !from.is_empty() && !to.is_empty() {
-                        glossary.push(GlossaryEntry { from: from.into(), to: to.into() });
-                    }
-                }
-            }
-            self.settings_draft.glossary = glossary;
+            self.settings_draft.glossary = storage::parse_glossary(&self.settings_glossary);
+            self.settings_draft.base_url = self.settings_draft.base_url.trim().to_string();
+            self.settings_draft.model = self.settings_draft.model.trim().to_string();
             self.settings_draft.extra_instructions = self.settings_draft.extra_instructions.trim().to_string();
-            let system_value = self.settings_draft.system_prompt.trim().to_string();
+            let system_value = self.settings_system_buf.trim().to_string();
             self.settings_draft.system_prompt = if system_value == DEFAULT_SYSTEM_PROMPT.trim() {
                 String::new()
             } else {
@@ -448,13 +411,10 @@ impl App {
                 self.show_toast(format!("{}: {err}", self.t("保存失败", "Save failed")));
             } else {
                 self.config = self.settings_draft.clone();
-                self.settings_open = false;
-                if self.panel_visible {
-                    self.start_translation();
-                }
+                self.on_settings_saved();
             }
         } else if cancel || should_close {
-            self.settings_open = false;
+            self.cancel_settings();
         }
     }
 
@@ -478,7 +438,7 @@ impl App {
         let title = if zh { "AI 审计" } else { "AI Audit" };
         let refresh_label = if zh { "刷新" } else { "Refresh" };
         let clear_label = if zh { "清空记录" } else { "Clear" };
-        let note_label = if zh { "记录只存在本机" } else { "Records stay on this device" };
+        let note_label = if zh { "记录只存在本机" } else { "Records stay on this machine" };
         let empty_label = if zh { "还没有请求记录" } else { "No requests yet" };
         let should_close;
 
@@ -498,7 +458,7 @@ impl App {
             let count_text = if zh {
                 format!("{} 条记录 · 共计 {}", entries.len(), total_label)
             } else {
-                format!("{} records · total {}", entries.len(), total_label)
+                format!("{} requests · total {}", entries.len(), total_label)
             };
             let frame = egui::Frame::new()
                 .fill(p.bg)
@@ -795,7 +755,7 @@ impl App {
                                                         let status_text = if entry.status == "ok" {
                                                             if zh { "成功" } else { "ok" }
                                                         } else {
-                                                            if zh { "失败" } else { "error" }
+                                                            if zh { "失败" } else { "failed" }
                                                         };
                                                         let mut meta = format!(
                                                             "{}  ·  {}  ·  {} ms  ·  {}  ·  {}  ·  #{}",
@@ -947,7 +907,7 @@ impl App {
             let removed_index = self.audit_entries.iter().position(|entry| entry.id == id);
             if let Ok(mut log) = self.audit.lock() {
                 log.delete(&id);
-                self.audit_entries = log.entries.clone();
+                self.audit_entries = log.recent_entries(200);
             }
             if let Some(index) = removed_index {
                 if self.audit_selected == Some(index) {
@@ -967,208 +927,10 @@ impl App {
             self.open_audit();
         }
         if clear {
-            if let Ok(mut log) = self.audit.lock() {
-                log.clear();
-            }
-            self.audit_entries.clear();
-            self.audit_selected = None;
+            self.clear_confirm = true;
         }
-    }
-
-    pub fn file_dialog_window(&mut self, ctx: &egui::Context) {
-        let Some(mut dialog) = self.file_dialog.take() else { return };
-        let p = theme::palette_ctx(ctx);
-        let zh = self.lang == Lang::Zh;
-        let screen = ctx.screen_rect();
-        let dialog_w = (screen.width() * 0.92).min(560.0).max(320.0);
-        let content_w = (dialog_w - 48.0).max(240.0);
-        let mut open_modal = true;
-        let mut confirm = false;
-        let mut cancel = false;
-        let title = match dialog.kind {
-            DialogKind::Open => if zh { "打开文件" } else { "Open file" },
-            DialogKind::SaveAs => if zh { "另存为" } else { "Save as" },
-        };
-        let frame = egui::Frame::new()
-            .fill(p.bg)
-            .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin {
-                left: 24,
-                right: 24,
-                top: 22,
-                bottom: 22,
-            });
-        let modal = egui::Modal::new(egui::Id::new("file_dialog_modal"))
-            .frame(frame)
-            .backdrop_color(Color32::from_black_alpha(90))
-            .show(ctx, |ui| {
-                ui.set_width(content_w);
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
-                ui.label(RichText::new(title).size(15.0).strong().color(p.fg));
-                ui.add_space(16.0);
-
-                ui.label(
-                    RichText::new(if zh { "文件路径" } else { "File path" })
-                        .size(12.0)
-                        .color(p.muted),
-                );
-                ui.add_space(5.0);
-                theme::input_frame(ui, |ui| {
-                    ui.add(
-                        TextEdit::singleline(&mut dialog.path)
-                            .frame(false)
-                            .margin(Margin::ZERO)
-                            .font(FontId::proportional(13.0))
-                            .text_color(p.fg)
-                            .desired_width(f32::INFINITY),
-                    );
-                });
-                if !dialog.error.is_empty() {
-                    ui.add_space(6.0);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&dialog.error)
-                                .size(12.0)
-                                .color(p.danger),
-                        )
-                        .wrap(),
-                    );
-                }
-                let path = PathBuf::from(dialog.path.trim());
-                let dir = if path.is_dir() {
-                    path.clone()
-                } else {
-                    path.parent().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
-                };
-                let mut entries: Vec<(String, PathBuf)> = Vec::new();
-                if let Ok(read) = fs::read_dir(&dir) {
-                    for entry in read.flatten() {
-                        let p = entry.path();
-                        let name = p
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_default();
-                        if name.starts_with('.') {
-                            continue;
-                        }
-                        entries.push((name, p));
-                    }
-                }
-                entries.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new(format!(
-                        "{}: {}",
-                        if zh { "目录" } else { "Directory" },
-                        dir.display()
-                    ))
-                    .size(12.0)
-                    .color(p.muted),
-                );
-                ui.add_space(5.0);
-                ScrollArea::vertical()
-                    .id_salt("file_list")
-                    .max_height(220.0)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        if let Some(parent) = dir.parent() {
-                            if dialog_list_row(ui, "file_parent", "..", p).clicked() {
-                                dialog.path = parent.to_string_lossy().to_string();
-                                dialog.error.clear();
-                            }
-                        }
-                        for (name, entry_path) in entries {
-                            let label = if entry_path.is_dir() {
-                                format!("{name}/")
-                            } else {
-                                name
-                            };
-                            if dialog_list_row(ui, ("file_row", &label), &label, p).clicked() {
-                                if entry_path.is_dir() {
-                                    dialog.path = entry_path.to_string_lossy().to_string();
-                                } else {
-                                    dialog.path = entry_path.to_string_lossy().to_string();
-                                    match dialog.kind {
-                                        DialogKind::Open => confirm = true,
-                                        DialogKind::SaveAs => {}
-                                    }
-                                }
-                                dialog.error.clear();
-                            }
-                        }
-                    });
-
-                ui.add_space(18.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let ok_label = match dialog.kind {
-                        DialogKind::Open => if zh { "打开" } else { "Open" },
-                        DialogKind::SaveAs => if zh { "保存" } else { "Save" },
-                    };
-                    if theme::button(
-                        ui,
-                        "file_confirm",
-                        ok_label,
-                        theme::ButtonKind::Primary,
-                        false,
-                    )
-                    .clicked()
-                    {
-                        confirm = true;
-                    }
-                    if theme::button(
-                        ui,
-                        "file_cancel",
-                        if zh { "取消" } else { "Cancel" },
-                        theme::ButtonKind::Outline,
-                        false,
-                    )
-                    .clicked()
-                    {
-                        cancel = true;
-                    }
-                });
-            });
-        let should_close = modal.should_close();
-        if should_close {
-            open_modal = false;
-        }
-        if confirm {
-            match dialog.kind {
-                DialogKind::Open => {
-                    let path = PathBuf::from(dialog.path.trim());
-                    if path.is_dir() {
-                        dialog.error = if zh { "请选择文件".into() } else { "Choose a file".into() };
-                        self.file_dialog = Some(dialog);
-                    } else if let Err(err) = self.open_path(&path, true) {
-                        let msg = match err.as_str() {
-                            "TOO_LARGE" => if zh { "文件超过 5 MB，暂不支持打开" } else { "File is larger than 5 MB" },
-                            "BINARY" => if zh { "这看起来不是文本文件" } else { "Not a text file" },
-                            _ => if zh { "无法打开这个文件" } else { "Could not open this file" },
-                        };
-                        dialog.error = msg.to_string();
-                        self.file_dialog = Some(dialog);
-                    }
-                }
-                DialogKind::SaveAs => {
-                    let path = PathBuf::from(dialog.path.trim());
-                    let index = self.active;
-                    if let Some(tab) = self.tabs.get_mut(index) {
-                        tab.path = Some(path);
-                    }
-                    if self.write_tab(index) {
-                        // ok
-                    } else {
-                        dialog.error = if zh { "保存失败" } else { "Save failed" }.into();
-                        self.file_dialog = Some(dialog);
-                    }
-                }
-            }
-        } else if !cancel && open_modal {
-            self.file_dialog = Some(dialog);
+        if self.clear_confirm {
+            self.clear_confirm_window(ctx);
         }
     }
 
@@ -1184,7 +946,12 @@ impl App {
         let message = if zh {
             format!("是否保存对「{}」的更改？", confirm.name)
         } else {
-            format!("Save changes to {}?", confirm.name)
+            format!("Do you want to save the changes to “{}”?", confirm.name)
+        };
+        let detail = if zh {
+            "如果不保存，你的更改将会丢失。"
+        } else {
+            "Your changes will be lost if you don’t save them."
         };
         let frame = egui::Frame::new()
             .fill(p.bg)
@@ -1207,6 +974,10 @@ impl App {
                 ui.add(
                     egui::Label::new(RichText::new(message).size(13.0).color(p.fg)).wrap(),
                 );
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(RichText::new(detail).size(12.0).color(p.muted)).wrap(),
+                );
                 ui.add_space(18.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -1224,7 +995,7 @@ impl App {
                     if theme::button(
                         ui,
                         "confirm_discard",
-                        if zh { "不保存" } else { "Don't save" },
+                        if zh { "不保存" } else { "Don't Save" },
                         theme::ButtonKind::Outline,
                         false,
                     )
@@ -1245,56 +1016,143 @@ impl App {
                     }
                 });
             });
-        if modal.should_close() && choice.is_none() {
+        let mc = modal.should_close();
+        if mc && choice.is_none() {
             choice = Some(2);
+        }
+        if choice.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+            choice = Some(0);
         }
         match choice {
             Some(0) => match confirm.action {
                 PendingClose::Tab(id) => {
                     if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
-                        let has_path = self.tabs[index].path.is_some();
-                        let saved = self.save_tab(index, false);
-                        if has_path && saved {
-                            self.close_tab_now(id);
+                        if self.tabs[index].path.is_some() {
+                            if self.write_tab(index) {
+                                self.close_tab_now(id);
+                            }
+                        } else {
+                            self.request_save(index, false, SavePurpose::CloseTab);
                         }
                     }
                 }
                 PendingClose::Quit => {
-                    let count = self.tabs.len();
-                    for index in 0..count {
-                        if self.tabs.get(index).is_some_and(|tab| tab.dirty && tab.path.is_some()) {
-                            self.write_tab(index);
-                        }
-                    }
-                    if self.tabs.iter().all(|tab| !tab.dirty) {
-                        self.closing = true;
-                        self.save_session_now();
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    } else {
-                        self.closing = false;
-                        self.show_toast(if zh {
-                            "有未命名文件需要另存为".into()
+                    if let Some(index) = self
+                        .tabs
+                        .iter()
+                        .position(|tab| Some(tab.id) == confirm.tab_id)
+                    {
+                        if self.tabs[index].path.is_some() {
+                            if self.write_tab(index) {
+                                self.advance_quit(ctx);
+                            } else {
+                                self.abort_quit();
+                            }
                         } else {
-                            "An untitled file needs Save As".into()
-                        });
+                            self.request_save(index, false, SavePurpose::Quit);
+                        }
+                    } else {
+                        self.advance_quit(ctx);
                     }
                 }
             },
             Some(1) => match confirm.action {
                 PendingClose::Tab(id) => self.close_tab_now(id),
                 PendingClose::Quit => {
-                    for tab in &mut self.tabs {
+                    if let Some(tab) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|tab| Some(tab.id) == confirm.tab_id)
+                    {
                         tab.dirty = false;
                     }
-                    self.closing = true;
-                    self.save_session_now();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.advance_quit(ctx);
                 }
             },
-            Some(2) | None => {
+            Some(2) => match confirm.action {
+                PendingClose::Tab(_) => {}
+                PendingClose::Quit => self.abort_quit(),
+            },
+            None => {
+                // Still waiting for the user's decision: keep the modal open.
                 self.confirm = Some(confirm);
             }
             _ => {}
+        }
+    }
+
+    fn clear_confirm_window(&mut self, ctx: &egui::Context) {
+        let p = theme::palette_ctx(ctx);
+        let zh = self.lang == Lang::Zh;
+        let mut choice: Option<u8> = None;
+        let message = if zh {
+            "确定清空全部请求记录？"
+        } else {
+            "Clear all request records?"
+        };
+        let frame = egui::Frame::new()
+            .fill(p.bg)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin {
+                left: 24,
+                right: 24,
+                top: 22,
+                bottom: 22,
+            });
+        let modal = egui::Modal::new(egui::Id::new("audit_clear_confirm"))
+            .frame(frame)
+            .backdrop_color(Color32::from_black_alpha(90))
+            .show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                ui.label(
+                    RichText::new(if zh { "清空记录" } else { "Clear records" })
+                        .size(15.0)
+                        .strong()
+                        .color(p.fg),
+                );
+                ui.add_space(12.0);
+                ui.add(egui::Label::new(RichText::new(message).size(13.0).color(p.fg)).wrap());
+                ui.add_space(18.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if theme::button(
+                        ui,
+                        "audit_clear_yes",
+                        if zh { "清空" } else { "Clear" },
+                        theme::ButtonKind::Primary,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        choice = Some(0);
+                    }
+                    if theme::button(
+                        ui,
+                        "audit_clear_no",
+                        if zh { "取消" } else { "Cancel" },
+                        theme::ButtonKind::Outline,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        choice = Some(1);
+                    }
+                });
+            });
+        if modal.should_close() && choice.is_none() {
+            choice = Some(1);
+        }
+        if choice == Some(0) {
+            if let Ok(mut log) = self.audit.lock() {
+                log.clear();
+            }
+            self.audit_entries.clear();
+            self.audit_selected = None;
+            self.clear_confirm = false;
+        } else if choice.is_some() || modal.should_close() {
+            self.clear_confirm = false;
         }
     }
 }

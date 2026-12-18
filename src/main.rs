@@ -9,18 +9,28 @@ mod translate;
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
+    storage::ensure_migrated();
+    let saved = storage::load_session();
     let icon = egui::IconData {
         rgba: include_bytes!("../assets/icon-256.rgba").to_vec(),
         width: 256,
         height: 256,
     };
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_app_id("org.wgxls.yiji")
+        .with_title("Yiji")
+        .with_icon(icon)
+        .with_inner_size([
+            saved.window.width.max(720.0),
+            saved.window.height.max(460.0),
+        ])
+        .with_min_inner_size([720.0, 460.0])
+        .with_maximized(saved.window.maximized);
+    if let (Some(x), Some(y)) = (saved.window.x, saved.window.y) {
+        viewport = viewport.with_position([x, y]);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_app_id("org.wgxls.yiji")
-            .with_title("Yiji · 译记")
-            .with_icon(icon)
-            .with_inner_size([1080.0, 720.0])
-            .with_min_inner_size([560.0, 360.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(

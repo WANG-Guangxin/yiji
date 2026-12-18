@@ -1,7 +1,8 @@
 use crate::scroll::{build_anchors, map_scroll_top};
 use crate::theme;
 use crate::storage::{
-    self, AuditEntry, AuditLog, BlockCache, Config, GlossaryEntry, SessionState,
+    self, AuditEntry, AuditLog, BlockCache, Config, SessionData, SessionState, UiState,
+    WindowState,
 };
 use crate::translate::{
     BlockPhase, DEFAULT_SYSTEM_PROMPT, PlanBlock, STYLE_IDS, TARGET_LANGS, TranslateEvent,
@@ -14,7 +15,8 @@ use eframe::egui::{
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc::Receiver};
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
@@ -56,9 +58,7 @@ impl PanelBlock {
     pub fn display_text(&self) -> &str {
         match self.state {
             BlockUiState::Pending => &self.source,
-            BlockUiState::Streaming => {
-                if self.translated.is_empty() { &self.source } else { &self.translated }
-            }
+            BlockUiState::Streaming => &self.translated,
             BlockUiState::Done => &self.translated,
             BlockUiState::Error => &self.source,
         }
@@ -72,6 +72,8 @@ pub struct Tab {
     pub content: String,
     pub eol_crlf: bool,
     pub dirty: bool,
+    pub scroll_offset: f32,
+    pub cursor: usize,
 }
 
 pub struct ActiveTranslation {
@@ -93,16 +95,26 @@ pub struct SyncState {
     pub panel_blocks: Vec<(f32, f32)>,
 }
 
-#[derive(Clone)]
-pub enum DialogKind {
-    Open,
-    SaveAs,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SavePurpose {
+    Normal,
+    CloseTab,
+    Quit,
 }
 
-pub struct FileDialogState {
-    pub kind: DialogKind,
-    pub path: String,
-    pub error: String,
+pub enum NativeResult {
+    Open(Vec<PathBuf>),
+    Save(Option<PathBuf>),
+}
+
+pub enum DialogPending {
+    Open,
+    Save { tab_id: u64, purpose: SavePurpose },
+}
+
+pub struct NativeDialog {
+    pub rx: Receiver<NativeResult>,
+    pub pending: DialogPending,
 }
 
 pub enum PendingClose {
@@ -132,6 +144,7 @@ pub struct App {
     pub translation: Option<ActiveTranslation>,
     pub translation_errors: usize,
     pub retranslate_at: Option<Instant>,
+    pub retranslate_force: bool,
     pub last_translated_content: String,
     pub sync: SyncState,
     pub frame_editor_offset: f32,
@@ -145,23 +158,41 @@ pub struct App {
     pub settings_open: bool,
     pub settings_draft: Config,
     pub settings_glossary: String,
+    pub settings_system_buf: String,
+    pub settings_focus_url: bool,
+    pub pending_panel_enable: bool,
     pub key_draft: String,
     pub audit_open: bool,
     pub audit_entries: Vec<AuditEntry>,
     pub audit_selected: Option<usize>,
+    pub clear_confirm: bool,
     pub menu_open: bool,
-    pub file_dialog: Option<FileDialogState>,
+    pub native_dialog: Option<NativeDialog>,
     pub confirm: Option<ConfirmState>,
     pub pending_jump_line: Option<usize>,
+    pub pending_focus_editor: bool,
+    pub find_open: bool,
+    pub find_query: String,
+    pub find_focus: bool,
+    pub find_jump: Option<i32>,
+    pub find_current: usize,
     pub toast: Option<(String, Instant)>,
     pub lang: Lang,
     pub font_size: f32,
+    pub wrap: bool,
+    pub theme_pref: String,
+    pub recent: Vec<String>,
+    pub window_state: WindowState,
     pub session_save_at: Option<Instant>,
     pub closing: bool,
+    pub allow_close: bool,
+    pub close_queue: Vec<u64>,
+    pub last_title: String,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        storage::ensure_migrated();
         setup_fonts(&cc.egui_ctx);
         crate::theme::install(&cc.egui_ctx);
         let mut config = storage::load_config();
@@ -170,7 +201,7 @@ impl App {
         let cache = Arc::new(Mutex::new(BlockCache::load()));
         let audit = Arc::new(Mutex::new(AuditLog::new()));
         let saved = storage::load_session();
-        let lang = match saved.lang.as_deref() {
+        let lang = match saved.ui.lang.as_deref() {
             Some("zh-CN") | Some("zh") => Lang::Zh,
             Some("en") => Lang::En,
             _ => Lang::from_env(),
@@ -192,6 +223,7 @@ impl App {
             translation: None,
             translation_errors: 0,
             retranslate_at: None,
+            retranslate_force: false,
             last_translated_content: String::new(),
             sync: SyncState::default(),
             frame_editor_offset: 0.0,
@@ -204,22 +236,39 @@ impl App {
             caret_activity: 0.0,
             settings_open: false,
             settings_glossary: String::new(),
+            settings_system_buf: String::new(),
+            settings_focus_url: false,
+            pending_panel_enable: false,
             key_draft: String::new(),
             audit_open: false,
             audit_entries: Vec::new(),
             audit_selected: None,
+            clear_confirm: false,
             menu_open: false,
-            file_dialog: None,
+            native_dialog: None,
             confirm: None,
             pending_jump_line: None,
+            pending_focus_editor: false,
+            find_open: false,
+            find_query: String::new(),
+            find_focus: false,
+            find_jump: None,
+            find_current: 0,
             toast: None,
             lang,
-            font_size: saved.font_size.unwrap_or(15.0).clamp(10.0, 30.0),
+            font_size: saved.ui.font_size.clamp(10.0, 30.0),
+            wrap: saved.ui.wrap,
+            theme_pref: saved.ui.theme.clone(),
+            recent: saved.recent.clone(),
+            window_state: saved.window.clone(),
             session_save_at: None,
             closing: false,
+            allow_close: false,
+            close_queue: Vec::new(),
+            last_title: String::new(),
         };
 
-        let mut opened: Vec<String> = saved.files.clone();
+        let mut opened: Vec<String> = saved.session.files.clone();
         let cli_args: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
         for arg in cli_args {
             if !opened.contains(&arg) {
@@ -227,12 +276,12 @@ impl App {
             }
         }
         for file in opened {
-            let _ = app.open_path(Path::new(&file), false);
+            app.open_path_with_toast(Path::new(&file), false);
         }
         if app.tabs.is_empty() {
             app.new_tab();
         } else {
-            let active = saved.active.min(app.tabs.len().saturating_sub(1));
+            let active = saved.session.active.min(app.tabs.len().saturating_sub(1));
             app.activate_index(active, false);
         }
         app
@@ -244,10 +293,6 @@ impl App {
 
     pub fn active_tab(&self) -> Option<&Tab> {
         self.tabs.get(self.active)
-    }
-
-    pub fn active_tab_mut(&mut self) -> Option<&mut Tab> {
-        self.tabs.get_mut(self.active)
     }
 
     pub fn new_tab(&mut self) {
@@ -262,28 +307,37 @@ impl App {
             content: String::new(),
             eol_crlf: false,
             dirty: false,
+            scroll_offset: 0.0,
+            cursor: 0,
         });
         self.activate_index(self.tabs.len() - 1, false);
     }
 
-    pub fn activate_index(&mut self, index: usize, retranslate: bool) {
+    pub fn activate_index(&mut self, index: usize, _retranslate: bool) {
         if index >= self.tabs.len() {
             return;
         }
+        if let Some(prev) = self.tabs.get_mut(self.active) {
+            prev.scroll_offset = self.frame_editor_offset;
+            prev.cursor = self.cursor_index;
+        }
         let changed = self.active != index;
         self.active = index;
-        let tab_id = self.tabs[index].id;
-        self.sync.pending_editor = Some(0.0);
+        let (target_scroll, target_cursor, tab_id) = {
+            let tab = &self.tabs[index];
+            (tab.scroll_offset, tab.cursor, tab.id)
+        };
+        self.sync.pending_editor = Some(target_scroll);
         self.sync.last_editor = None;
         self.sync.last_panel = None;
         self.sync.need_align_panel = true;
+        self.cursor_index = target_cursor;
+        self.pending_focus_editor = true;
+        let _ = tab_id;
         self.mark_session_changed();
-        if changed || retranslate {
-            if self.panel_visible {
-                if self.sync.last_panel.is_some() || retranslate || tab_id != 0 {
-                    self.retranslate_at = Some(Instant::now());
-                }
-            }
+        if self.panel_visible && (changed || _retranslate) {
+            self.retranslate_force = true;
+            self.retranslate_at = Some(Instant::now() + Duration::from_millis(60));
         }
     }
 
@@ -293,6 +347,14 @@ impl App {
                 self.activate_index(index, false);
             }
         }
+    }
+
+    pub fn add_recent(&mut self, path: &Path) {
+        let text = path.to_string_lossy().to_string();
+        self.recent.retain(|item| item != &text);
+        self.recent.insert(0, text);
+        self.recent.truncate(10);
+        self.mark_session_changed();
     }
 
     pub fn open_path(&mut self, path: &Path, activate: bool) -> Result<(), String> {
@@ -308,63 +370,126 @@ impl App {
             return Ok(());
         }
         let file = read_text_file(&canonical)?;
+        let stored = path.to_path_buf();
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         self.tabs.push(Tab {
             id,
-            path: Some(canonical),
+            path: Some(stored.clone()),
             name: file.name,
             content: file.content,
             eol_crlf: file.crlf,
             dirty: false,
+            scroll_offset: 0.0,
+            cursor: 0,
         });
         if activate {
             self.activate_index(self.tabs.len() - 1, false);
         }
+        self.add_recent(&stored);
+        self.mark_session_changed();
         Ok(())
     }
 
-    pub fn save_tab(&mut self, index: usize, force_dialog: bool) -> bool {
-        let Some(tab) = self.tabs.get(index) else { return false };
+    pub fn open_path_with_toast(&mut self, path: &Path, activate: bool) {
+        if let Err(err) = self.open_path(path, activate) {
+            self.toast_error_for(err, path);
+        }
+    }
+
+    pub fn save_tab(&mut self, index: usize, force_dialog: bool) {
+        self.request_save(index, force_dialog, SavePurpose::Normal);
+    }
+
+    pub fn request_save(&mut self, index: usize, force_dialog: bool, purpose: SavePurpose) {
+        let Some(tab) = self.tabs.get(index) else { return };
         let needs_dialog = force_dialog || tab.path.is_none();
+        let tab_id = tab.id;
         if needs_dialog {
+            if self.native_dialog.is_some() {
+                if purpose == SavePurpose::Quit {
+                    self.abort_quit();
+                }
+                return;
+            }
             let suggested = tab
                 .path
                 .as_ref()
                 .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|| format!("{}.txt", tab.name));
-            self.file_dialog = Some(FileDialogState {
-                kind: DialogKind::SaveAs,
-                path: suggested,
-                error: String::new(),
+                .unwrap_or_else(|| {
+                    let lower = tab.name.to_lowercase();
+                    if lower.ends_with(".txt") {
+                        tab.name.clone()
+                    } else {
+                        format!("{}.txt", tab.name)
+                    }
+                });
+            let (tx, rx) = channel();
+            std::thread::spawn(move || {
+                let path = PathBuf::from(&suggested);
+                let mut dialog = rfd::FileDialog::new()
+                    .add_filter("Markdown", &["md"])
+                    .add_filter("Text", &["txt"])
+                    .add_filter("All files", &["*"]);
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        dialog = dialog.set_directory(parent);
+                    }
+                }
+                if let Some(name) = path.file_name() {
+                    dialog = dialog.set_file_name(name.to_string_lossy().to_string());
+                }
+                let chosen = dialog.save_file();
+                let _ = tx.send(NativeResult::Save(chosen));
             });
-            return false;
+            self.native_dialog = Some(NativeDialog {
+                rx,
+                pending: DialogPending::Save { tab_id, purpose },
+            });
+            return;
         }
-        self.write_tab(index)
+        let ok = self.write_tab(index);
+        if ok {
+            match purpose {
+                SavePurpose::CloseTab => self.close_tab_now(tab_id),
+                SavePurpose::Quit => {}
+                SavePurpose::Normal => {}
+            }
+        } else if purpose == SavePurpose::Quit {
+            self.abort_quit();
+        }
     }
 
     pub fn write_tab(&mut self, index: usize) -> bool {
-        let Some(tab) = self.tabs.get_mut(index) else { return false };
+        let Some(tab) = self.tabs.get(index) else { return false };
         let Some(path) = tab.path.clone() else { return false };
         match write_text_file(&path, &tab.content, tab.eol_crlf) {
             Ok(()) => {
-                tab.dirty = false;
-                tab.name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| tab.name.clone());
+                if let Some(tab) = self.tabs.get_mut(index) {
+                    tab.dirty = false;
+                    tab.name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| tab.name.clone());
+                }
+                self.add_recent(&path);
                 self.mark_session_changed();
                 true
             }
-            Err(err) => {
-                self.show_toast(format!("{}: {err}", self.t("保存失败", "Save failed")));
+            Err(_) => {
+                self.show_toast(self.t("保存失败", "Could not save").to_string());
                 false
             }
         }
     }
 
     pub fn close_tab_request(&mut self, id: u64) {
+        if self.closing || self.confirm.is_some() {
+            return;
+        }
         let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else { return };
-        let tab = &self.tabs[index];
-        if tab.dirty {
-            let name = tab.name.clone();
+        if self.tabs[index].dirty {
+            let name = self.tabs[index].name.clone();
             self.confirm = Some(ConfirmState {
                 tab_id: Some(id),
                 name,
@@ -377,19 +502,28 @@ impl App {
 
     pub fn close_tab_now(&mut self, id: u64) {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else { return };
+        let was_active = self.tabs[index].id == self.tabs.get(self.active).map(|t| t.id).unwrap_or(0);
         self.tabs.remove(index);
         if self.tabs.is_empty() {
             self.new_tab();
             return;
         }
-        if self.active >= self.tabs.len() {
-            self.activate_index(self.tabs.len() - 1, true);
+        if was_active {
+            let next = index.min(self.tabs.len() - 1);
+            self.activate_index(next, true);
+            if self.panel_visible {
+                self.retranslate_at = Some(Instant::now());
+            }
         } else if index < self.active {
             self.active -= 1;
-        } else if index == self.active {
-            self.activate_index(index.min(self.tabs.len() - 1), true);
+            self.mark_session_changed();
+        } else {
+            self.mark_session_changed();
         }
-        self.mark_session_changed();
+        if self.panel_visible && was_active {
+            self.retranslate_force = true;
+            self.retranslate_at = Some(Instant::now());
+        }
     }
 
     pub fn show_toast(&mut self, text: String) {
@@ -401,15 +535,27 @@ impl App {
     }
 
     pub fn save_session_now(&mut self) {
+        let file_tabs: Vec<&Tab> = self.tabs.iter().filter(|tab| tab.path.is_some()).collect();
+        let active_path = self.active_tab().and_then(|tab| tab.path.as_ref());
+        let active = active_path
+            .and_then(|path| file_tabs.iter().position(|tab| tab.path.as_ref() == Some(path)))
+            .unwrap_or(0);
         let state = SessionState {
-            files: self
-                .tabs
-                .iter()
-                .filter_map(|tab| tab.path.as_ref().map(|p| p.to_string_lossy().to_string()))
-                .collect(),
-            active: self.active.min(self.tabs.len().saturating_sub(1)),
-            font_size: Some(self.font_size),
-            lang: Some(if self.lang == Lang::Zh { "zh-CN".into() } else { "en".into() }),
+            recent: self.recent.clone(),
+            session: SessionData {
+                files: file_tabs
+                    .iter()
+                    .filter_map(|tab| tab.path.as_ref().map(|p| p.to_string_lossy().to_string()))
+                    .collect(),
+                active,
+            },
+            window: self.window_state.clone(),
+            ui: UiState {
+                lang: Some(if self.lang == Lang::Zh { "zh-CN".into() } else { "en".into() }),
+                wrap: self.wrap,
+                font_size: self.font_size,
+                theme: self.theme_pref.clone(),
+            },
         };
         storage::save_session(&state);
     }
@@ -419,6 +565,7 @@ impl App {
             return;
         }
         if self.api_key.trim().is_empty() {
+            self.pending_panel_enable = true;
             self.open_settings();
             return;
         }
@@ -427,12 +574,12 @@ impl App {
         if self.translation.as_ref().is_some_and(|t| {
             t.doc_id > 0 && !t.cancel.load(Ordering::SeqCst)
         }) {
-            // Cancel previous work; the old receiver is dropped below.
             let _ = self.translation.as_ref().map(|t| t.cancel.store(true, Ordering::SeqCst));
         }
         self.translation = None;
         self.last_translated_content = text.clone();
         self.retranslate_at = None;
+        self.retranslate_force = false;
         self.translation_errors = 0;
 
         if text.trim().is_empty() {
@@ -464,20 +611,23 @@ impl App {
     pub fn toggle_panel(&mut self) {
         self.panel_visible = !self.panel_visible;
         if !self.panel_visible {
+            self.pending_panel_enable = false;
             self.cancel_translation();
             return;
         }
+        self.sync.need_align_panel = true;
         if self.api_key.trim().is_empty() {
+            self.pending_panel_enable = true;
             self.open_settings();
-            if self.api_key.trim().is_empty() {
-                self.panel_visible = false;
-                return;
-            }
+            return;
         }
         self.start_translation();
     }
 
     pub fn open_settings(&mut self) {
+        if self.settings_open {
+            return;
+        }
         self.settings_draft = self.config.clone();
         self.settings_glossary = self
             .config
@@ -486,8 +636,162 @@ impl App {
             .map(|e| format!("{} => {}", e.from, e.to))
             .collect::<Vec<_>>()
             .join("\n");
+        self.settings_system_buf = if self.config.system_prompt.trim().is_empty() {
+            DEFAULT_SYSTEM_PROMPT.to_string()
+        } else {
+            self.config.system_prompt.clone()
+        };
         self.key_draft.clear();
+        self.settings_focus_url = true;
         self.settings_open = true;
+    }
+
+    pub fn cancel_settings(&mut self) {
+        self.settings_open = false;
+        if self.pending_panel_enable {
+            self.pending_panel_enable = false;
+            if self.api_key.trim().is_empty() {
+                self.panel_visible = false;
+                self.cancel_translation();
+                self.show_toast(
+                    self.t("先配置模型接口和 API Key", "Configure the model endpoint and API key first")
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    pub fn on_settings_saved(&mut self) {
+        self.settings_open = false;
+        let pending = self.pending_panel_enable;
+        self.pending_panel_enable = false;
+        if pending && self.panel_visible {
+            if self.api_key.trim().is_empty() {
+                self.panel_visible = false;
+                self.cancel_translation();
+                self.show_toast(
+                    self.t("先配置模型接口和 API Key", "Configure the model endpoint and API key first")
+                        .to_string(),
+                );
+                return;
+            }
+            self.start_translation();
+            return;
+        }
+        if self.panel_visible {
+            self.start_translation();
+        }
+    }
+
+    pub fn launch_open_dialog(&mut self) {
+        if self.native_dialog.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let files = rfd::FileDialog::new()
+                .add_filter("Text", &["md", "markdown", "txt", "log", "json", "yml", "yaml"])
+                .add_filter("All files", &["*"])
+                .pick_files()
+                .unwrap_or_default();
+            let _ = tx.send(NativeResult::Open(files));
+        });
+        self.native_dialog = Some(NativeDialog { rx, pending: DialogPending::Open });
+    }
+
+    pub fn poll_native_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &self.native_dialog else { return };
+        let result = match dialog.rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(50));
+                None
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                match dialog.pending {
+                    DialogPending::Open => Some(NativeResult::Open(Vec::new())),
+                    DialogPending::Save { .. } => Some(NativeResult::Save(None)),
+                }
+            }
+        };
+        let Some(result) = result else { return };
+        let pending = self.native_dialog.take().unwrap().pending;
+        match (pending, result) {
+            (DialogPending::Open, NativeResult::Open(paths)) => {
+                for path in paths {
+                    self.open_path_with_toast(&path, true);
+                }
+            }
+            (DialogPending::Save { tab_id, purpose }, NativeResult::Save(choice)) => {
+                let Some(choice) = choice else {
+                    if purpose == SavePurpose::Quit {
+                        self.abort_quit();
+                    }
+                    return;
+                };
+                let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+                    if purpose == SavePurpose::Quit {
+                        self.abort_quit();
+                    }
+                    return;
+                };
+                // Match the original JS: path/name are updated before the write.
+                if let Some(tab) = self.tabs.get_mut(index) {
+                    tab.path = Some(choice.clone());
+                    tab.name = choice
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| tab.name.clone());
+                }
+                if self.write_tab(index) {
+                    match purpose {
+                        SavePurpose::Normal => {}
+                        SavePurpose::CloseTab => self.close_tab_now(tab_id),
+                        SavePurpose::Quit => self.advance_quit(ctx),
+                    }
+                } else if purpose == SavePurpose::Quit {
+                    self.abort_quit();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn advance_quit(&mut self, ctx: &egui::Context) {
+        while let Some(next_id) = self.close_queue.first().copied() {
+            self.close_queue.remove(0);
+            let Some(index) = self.tabs.iter().position(|tab| tab.id == next_id) else { continue };
+            if !self.tabs[index].dirty {
+                continue;
+            }
+            if self.active != index {
+                self.activate_index(index, false);
+            }
+            let name = self.tabs[index].name.clone();
+            self.confirm = Some(ConfirmState {
+                tab_id: Some(next_id),
+                name,
+                action: PendingClose::Quit,
+            });
+            return;
+        }
+        self.finish_quit(ctx);
+    }
+
+    pub fn finish_quit(&mut self, ctx: &egui::Context) {
+        self.confirm = None;
+        self.save_session_now();
+        self.session_save_at = None;
+        self.closing = true;
+        self.allow_close = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    pub fn abort_quit(&mut self) {
+        self.closing = false;
+        self.allow_close = false;
+        self.close_queue.clear();
+        self.confirm = None;
     }
 
     pub fn process_translation_events(&mut self, ctx: &egui::Context) {
@@ -522,6 +826,7 @@ impl App {
                         BlockPhase::Start => {
                             block.state = BlockUiState::Streaming;
                             block.translated.clear();
+                            self.sync.need_align_panel = true;
                         }
                         BlockPhase::Done => {
                             block.state = BlockUiState::Done;
@@ -545,8 +850,9 @@ impl App {
                     if errors > 0 {
                         self.translation_errors = errors;
                         let msg = format!(
-                            "{} {errors}",
-                            self.t("段翻译失败，见 AI 审计", "block(s) failed, see AI audit")
+                            "{} {}",
+                            errors,
+                            self.t("段翻译失败，见 AI 审计", "blocks failed — see AI Audit")
                         );
                         self.toast = Some((msg, Instant::now()));
                     }
@@ -561,7 +867,7 @@ impl App {
             if let Some(at) = self.retranslate_at {
                 if Instant::now() >= at {
                     let current = self.active_tab().map(|t| t.content.clone()).unwrap_or_default();
-                    if current != self.last_translated_content {
+                    if self.retranslate_force || current != self.last_translated_content {
                         self.start_translation();
                     } else {
                         self.retranslate_at = None;
@@ -672,7 +978,7 @@ fn read_text_file(path: &Path) -> Result<FilePayload, String> {
         content.remove(0);
     }
     let crlf = content.contains("\r\n");
-    let content = if crlf { content.replace("\r\n", "\n") } else { content.replace('\r', "\n") };
+    let content = if crlf { content.replace("\r\n", "\n") } else { content };
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -782,9 +1088,29 @@ pub fn setup_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+fn viewport_window_state(ctx: &egui::Context, prev: &WindowState) -> WindowState {
+    let info = ctx.input(|i| i.viewport().clone());
+    let maximized = info.maximized.unwrap_or(false);
+    let mut next = prev.clone();
+    next.maximized = maximized;
+    if !maximized {
+        if let Some(inner) = info.inner_rect {
+            next.width = inner.width().max(1.0);
+            next.height = inner.height().max(1.0);
+        }
+        if let Some(outer) = info.outer_rect {
+            next.x = Some(outer.left());
+            next.y = Some(outer.top());
+        }
+    }
+    next
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.window_state = viewport_window_state(ctx, &self.window_state);
         self.process_translation_events(ctx);
+        self.poll_native_dialog(ctx);
         self.flush_debounced_actions(ctx);
 
         let pending_editor = self.sync.pending_editor.take();
@@ -795,9 +1121,11 @@ impl eframe::App for App {
         self.top_bar(ctx);
         self.settings_window(ctx);
         self.audit_window(ctx);
-        self.file_dialog_window(ctx);
         self.confirm_window(ctx);
 
+        // Status bar is a full-width bottom panel: install it before the
+        // side panel so it is not narrowed to the editor column.
+        self.status_bar(ctx);
         if self.panel_visible {
             self.side_panel(ctx, pending_panel);
         } else {
@@ -805,10 +1133,19 @@ impl eframe::App for App {
             self.sync.pending_panel = None;
         }
         self.central_editor(ctx, pending_editor);
-        self.status_bar(ctx);
         self.finish_scroll_sync(ctx, pending_editor, pending_panel);
         self.toast_overlay(ctx);
         self.handle_close_request(ctx);
+
+        // Dynamic window title: "{name}{dirty dot} — Yiji".
+        let title = match self.active_tab() {
+            Some(tab) => format!("{}{} — Yiji", tab.name, if tab.dirty { " ●" } else { "" }),
+            None => "Yiji".to_string(),
+        };
+        if title != self.last_title {
+            self.last_title = title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
 
         if let Some(at) = self.session_save_at {
             if Instant::now().duration_since(at) > Duration::from_millis(400) {
@@ -824,3 +1161,47 @@ impl eframe::App for App {
 
 include!("app_ui.rs");
 include!("app_dialogs.rs");
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+
+    #[test]
+    fn crlf_normalization_only_touches_crlf_pairs() {
+        let dir = std::env::temp_dir().join(format!("yiji-cr-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let lf = dir.join("lf.txt");
+        fs::write(&lf, b"a\rb\r\nc").unwrap();
+        let file = read_text_file(&lf).unwrap();
+        assert_eq!(file.content, "a\rb\nc");
+        assert!(file.crlf);
+        write_text_file(&lf, &file.content, true).unwrap();
+        assert_eq!(fs::read(&lf).unwrap(), b"a\rb\r\nc");
+
+        let plain = dir.join("plain.txt");
+        fs::write(&plain, b"line1\nline2").unwrap();
+        let file = read_text_file(&plain).unwrap();
+        assert!(!file.crlf);
+        assert_eq!(file.content, "line1\nline2");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_matches_is_case_insensitive_and_skips_utf8_safely() {
+        let text = "Hello 世界 hello HELLO";
+        let matches = find_matches(text, "hello");
+        assert_eq!(matches.len(), 3);
+        assert_eq!(&text[matches[0].0..matches[0].1], "Hello");
+        assert_eq!(&text[matches[1].0..matches[1].1], "hello");
+        assert_eq!(&text[matches[2].0..matches[2].1], "HELLO");
+        assert!(find_matches(text, "不存在").is_empty());
+    }
+
+    #[test]
+    fn line_start_char_handles_first_and_later_lines() {
+        let text = "one\ntwo\nthree";
+        assert_eq!(line_start_char(text, 1), 0);
+        assert_eq!(line_start_char(text, 2), 4);
+        assert_eq!(line_start_char(text, 3), 8);
+    }
+}
