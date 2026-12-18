@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64
+            os: ubuntu-22.04
+            platform: linux-x86_64
+            archive: tar.gz
+          - name: Windows x64
+            os: windows-latest
+            platform: windows-x64
+            archive: zip
+          - name: macOS Intel
+            os: macos-15-intel
+            platform: macos-x64
+            archive: tar.gz
+          - name: macOS Apple Silicon
+            os: macos-15
+            platform: macos-arm64
+            archive: tar.gz
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libx11-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libwayland-dev \
+            libxcb1-dev libxi-dev libxcursor-dev libxrandr-dev \
+            libxext-dev libxrender-dev libfontconfig1-dev
+
+      - name: Test
+        run: cargo test --locked --release
+
+      - name: Build release
+        run: cargo build --locked --release
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          OUT="yiji-${VERSION}-${{ matrix.platform }}"
+          mkdir -p "dist/${OUT}"
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            cp target/release/yiji.exe "dist/${OUT}/yiji.exe"
+            (cd dist && 7z a "${OUT}.zip" "${OUT}")
+          else
+            cp target/release/yiji "dist/${OUT}/yiji"
+            chmod +x "dist/${OUT}/yiji"
+            tar -C dist -czf "dist/${OUT}.tar.gz" "${OUT}"
+          fi
+          ls -lh "dist/${OUT}.${{ matrix.archive }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yiji-${{ matrix.platform }}
+          path: dist/*.${{ matrix.archive }}
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
