@@ -93,6 +93,21 @@ fn line_start_char(text: &str, line: usize) -> usize {
     chars
 }
 
+fn ime_area_rect(row: Rect, clip_right: f32, windows: bool) -> Rect {
+    let top = row.top();
+    let bottom = row.bottom().max(top + 1.0);
+    let left = row.left();
+    if windows {
+        // winit on Windows feeds this to IMM32 as CFS_EXCLUDE rcArea.
+        // A zero-width area can be ignored by the IME, which then falls
+        // back to the default (bottom-of-window) candidate position.
+        let right = (clip_right - 12.0).max(left + 48.0);
+        Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom))
+    } else {
+        Rect::from_min_max(egui::pos2(left, top), egui::pos2(left + 2.0, bottom))
+    }
+}
+
 impl App {
     pub fn flush_debounced_actions(&mut self, ctx: &egui::Context) {
         if let Some((_, at)) = &self.toast {
@@ -1106,13 +1121,22 @@ impl App {
                                             .ctx()
                                             .layer_transform_to_global(ui.layer_id())
                                             .unwrap_or_default();
-                                        let ime_rect = to_global * row;
+                                        let ime_row = ime_area_rect(
+                                            row,
+                                            ui.clip_rect().right(),
+                                            cfg!(target_os = "windows"),
+                                        );
+                                        let ime_rect = to_global * ime_row;
+                                        let cursor_rect = to_global * row;
                                         ui.ctx().output_mut(|o| {
                                             o.ime = Some(egui::output::IMEOutput {
                                                 rect: ime_rect,
-                                                cursor_rect: ime_rect,
+                                                cursor_rect,
                                             });
                                         });
+                                        if std::env::var_os("YIJI_DEBUG_IME").is_some() {
+                                            eprintln!("IME ime={ime_rect:?} cursor={cursor_rect:?} caret={cursor_value}");
+                                        }
                                         if is_empty {
                                             caret_rect = Some((row.left(), row.top(), row.bottom()));
                                         }

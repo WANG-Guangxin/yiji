@@ -1204,4 +1204,17 @@ mod parity_tests {
         assert_eq!(line_start_char(text, 2), 4);
         assert_eq!(line_start_char(text, 3), 8);
     }
+
+    #[test]
+    fn ime_area_covers_caret_row_and_is_never_zero_width() {
+        let row = Rect::from_min_max(egui::pos2(62.4, 145.0), egui::pos2(62.4, 172.0));
+        let windows = ime_area_rect(row, 1080.0, true);
+        assert_eq!(windows.left(), 62.4);
+        assert_eq!(windows.top(), 145.0);
+        assert_eq!(windows.bottom(), 172.0);
+        assert!(windows.width() > 1000.0);
+        let other = ime_area_rect(row, 1080.0, false);
+        assert_eq!(other.width(), 2.0);
+        assert_eq!(other.height(), 27.0);
+    }
 }
