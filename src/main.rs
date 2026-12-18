@@ -3,6 +3,7 @@
 mod app;
 mod scroll;
 mod storage;
+mod theme;
 mod translate;
 
 use eframe::egui;

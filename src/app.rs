@@ -1,4 +1,5 @@
 use crate::scroll::{build_anchors, map_scroll_top};
+use crate::theme;
 use crate::storage::{
     self, AuditEntry, AuditLog, BlockCache, Config, GlossaryEntry, SessionState,
 };
@@ -6,7 +7,10 @@ use crate::translate::{
     BlockPhase, DEFAULT_SYSTEM_PROMPT, PlanBlock, STYLE_IDS, TARGET_LANGS, TranslateEvent,
     spawn_translation,
 };
-use eframe::egui::{self, Align, Color32, FontId, Layout, RichText, ScrollArea, TextEdit};
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Rect, RichText,
+    ScrollArea, Sense, Stroke, TextEdit, Ui,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -144,6 +148,7 @@ pub struct App {
     pub audit_open: bool,
     pub audit_entries: Vec<AuditEntry>,
     pub audit_selected: Option<usize>,
+    pub menu_open: bool,
     pub file_dialog: Option<FileDialogState>,
     pub confirm: Option<ConfirmState>,
     pub pending_jump_line: Option<usize>,
@@ -157,6 +162,7 @@ pub struct App {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_fonts(&cc.egui_ctx);
+        crate::theme::install(&cc.egui_ctx);
         let mut config = storage::load_config();
         config.normalize();
         let api_key = storage::load_key();
@@ -200,6 +206,7 @@ impl App {
             audit_open: false,
             audit_entries: Vec::new(),
             audit_selected: None,
+            menu_open: false,
             file_dialog: None,
             confirm: None,
             pending_jump_line: None,
