@@ -1217,4 +1217,16 @@ mod parity_tests {
         assert_eq!(other.width(), 2.0);
         assert_eq!(other.height(), 27.0);
     }
+
+    #[test]
+    fn caret_height_matches_font_row_height_centered_in_line_box() {
+        let row = Rect::from_min_max(egui::pos2(62.4, 145.0), egui::pos2(62.4, 171.7));
+        let (top, bottom) = caret_span(row, 21.71875);
+        assert!((bottom - top - 21.71875).abs() < 0.001);
+        assert!(((top + bottom) * 0.5 - (145.0 + 171.7) * 0.5).abs() < 0.001);
+        // Clamp if a font metric is ever taller than the configured line box.
+        let (top, bottom) = caret_span(row, 50.0);
+        assert!((top - 145.0).abs() < 0.001);
+        assert!((bottom - 171.7).abs() < 0.001);
+    }
 }

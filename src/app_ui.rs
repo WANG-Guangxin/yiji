@@ -108,6 +108,12 @@ fn ime_area_rect(row: Rect, clip_right: f32, windows: bool) -> Rect {
     }
 }
 
+fn caret_span(row: Rect, font_row_height: f32) -> (f32, f32) {
+    let center = (row.top() + row.bottom()) * 0.5;
+    let height = font_row_height.min(row.height()).max(1.0);
+    (center - height * 0.5, center + height * 0.5)
+}
+
 impl App {
     pub fn flush_debounced_actions(&mut self, ctx: &egui::Context) {
         if let Some((_, at)) = &self.toast {
@@ -1114,6 +1120,18 @@ impl App {
                                             .galley
                                             .pos_from_cursor(&range.primary)
                                             .translate(output.galley_pos.to_vec2());
+                                        // CodeMirror sizes its caret from the browser text
+                                        // range (the font's natural row height), centered in
+                                        // the 1.78 line box, not the whole 26.7px row.
+                                        let natural_height = ui.fonts(|f| {
+                                            f.row_height(&FontId::proportional(font_size))
+                                        });
+                                        let (caret_top, caret_bottom) =
+                                            caret_span(row, natural_height);
+                                        let caret_thin = egui::Rect::from_min_max(
+                                            egui::pos2(row.left(), caret_top),
+                                            egui::pos2(row.left(), caret_bottom),
+                                        );
                                         // egui reports the whole TextEdit as the IME area,
                                         // which makes OS candidate windows appear at the
                                         // bottom of the editor. Point them at the caret row.
@@ -1127,18 +1145,16 @@ impl App {
                                             cfg!(target_os = "windows"),
                                         );
                                         let ime_rect = to_global * ime_row;
-                                        let cursor_rect = to_global * row;
+                                        let cursor_rect = to_global * caret_thin;
                                         ui.ctx().output_mut(|o| {
                                             o.ime = Some(egui::output::IMEOutput {
                                                 rect: ime_rect,
                                                 cursor_rect,
                                             });
                                         });
-                                        if std::env::var_os("YIJI_DEBUG_IME").is_some() {
-                                            eprintln!("IME ime={ime_rect:?} cursor={cursor_rect:?} caret={cursor_value}");
-                                        }
                                         if is_empty {
-                                            caret_rect = Some((row.left(), row.top(), row.bottom()));
+                                            caret_rect =
+                                                Some((row.left(), caret_top, caret_bottom));
                                         }
                                     }
                                 }
