@@ -107,6 +107,12 @@ pub fn install(ctx: &egui::Context) {
         v.window_stroke = Stroke::new(1.0, p.border);
         v.window_corner_radius = CornerRadius::same(12);
         v.menu_corner_radius = CornerRadius::same(10);
+        v.popup_shadow = egui::epaint::Shadow {
+            offset: [0, 4],
+            blur: 16,
+            spread: 0,
+            color: Color32::from_black_alpha(40),
+        };
         v.hyperlink_color = p.accent;
         v.selection.bg_fill = p.selection;
         v.selection.stroke = Stroke::new(1.0, p.accent);
@@ -364,25 +370,41 @@ pub fn button(
     response
 }
 
-pub fn menu_item(
+pub fn menu_separator(ui: &mut Ui, width: f32) {
+    let p = palette(ui);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 9.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter()
+            .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, p.border));
+    }
+}
+
+pub fn menu_item_enabled(
     ui: &mut Ui,
     _id_salt: impl std::hash::Hash,
     label: &str,
     shortcut: &str,
     width: f32,
+    enabled: bool,
 ) -> Response {
     let p = palette(ui);
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
-    let hovered = response.hovered();
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 24.0), sense);
+    let hovered = enabled && response.hovered();
+    let fg = if enabled { p.fg } else { p.muted };
     if ui.is_rect_visible(rect) {
         if hovered {
             ui.painter()
                 .rect_filled(rect, CornerRadius::same(6), p.tab_hover);
         }
         let font = FontId::proportional(13.0);
-        let galley = layout_no_wrap(ui, label, font, p.fg);
+        let galley = layout_no_wrap(ui, label, font, fg);
         let pos = egui::pos2(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0);
-        ui.painter().galley(pos, galley, p.fg);
+        ui.painter().galley(pos, galley, fg);
         if !shortcut.is_empty() {
             let sfont = FontId::proportional(11.0);
             let sgalley = layout_no_wrap(ui, shortcut, sfont, p.muted);
@@ -393,10 +415,241 @@ pub fn menu_item(
             ui.painter().galley(spos, sgalley, p.muted);
         }
     }
-    if response.hovered() {
+    if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     response
+}
+
+pub fn menu_item(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    label: &str,
+    shortcut: &str,
+    width: f32,
+) -> Response {
+    menu_item_enabled(ui, id_salt, label, shortcut, width, true)
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct TextEditContextOutcome {
+    pub changed: bool,
+    pub cursor: Option<usize>,
+}
+
+pub(crate) fn byte_index_at_char(text: &str, char_idx: usize) -> usize {
+    text.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(text.len())
+}
+
+pub fn text_edit_context_menu(
+    output: &egui::widgets::text_edit::TextEditOutput,
+    text: &mut String,
+    zh: bool,
+    password: bool,
+) -> TextEditContextOutcome {
+    let mut outcome = TextEditContextOutcome::default();
+    let widget_id = output.response.id;
+    let redo_shortcut = if cfg!(target_os = "macos") {
+        "⇧⌘Z"
+    } else {
+        "Ctrl+Y"
+    };
+    let menu_w = 184.0;
+    output.response.context_menu(|ui| {
+        ui.set_width(menu_w);
+        ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
+        let ctx = ui.ctx().clone();
+        let char_count = text.chars().count();
+        let cursor_opt = output.state.cursor.char_range();
+        let cursor = cursor_opt.unwrap_or_else(|| {
+            egui::text::CCursorRange::one(egui::text::CCursor::new(char_count))
+        });
+        let sorted = cursor.sorted();
+        let start_char = sorted[0].index.min(char_count);
+        let end_char = sorted[1].index.min(char_count);
+        let has_selection = cursor_opt.is_some() && start_char < end_char;
+        let has_text = !text.is_empty();
+        let current = (cursor, text.clone());
+        let mut undoer = output.state.undoer();
+        let can_undo = undoer.has_undo(&current);
+        let can_redo = undoer.has_redo(&current);
+
+        let undo_resp = menu_item_enabled(
+            ui,
+            "ctx_undo",
+            if zh { "撤销" } else { "Undo" },
+            "Ctrl+Z",
+            menu_w,
+            can_undo,
+        );
+        let redo_resp = menu_item_enabled(
+            ui,
+            "ctx_redo",
+            if zh { "重做" } else { "Redo" },
+            redo_shortcut,
+            menu_w,
+            can_redo,
+        );
+        menu_separator(ui, menu_w);
+        let cut_resp = menu_item_enabled(
+            ui,
+            "ctx_cut",
+            if zh { "剪切" } else { "Cut" },
+            "Ctrl+X",
+            menu_w,
+            !password && has_selection,
+        );
+        let copy_resp = menu_item_enabled(
+            ui,
+            "ctx_copy",
+            if zh { "复制" } else { "Copy" },
+            "Ctrl+C",
+            menu_w,
+            !password && has_selection,
+        );
+        let paste_resp = menu_item_enabled(
+            ui,
+            "ctx_paste",
+            if zh { "粘贴" } else { "Paste" },
+            "Ctrl+V",
+            menu_w,
+            true,
+        );
+        menu_separator(ui, menu_w);
+        let select_all_resp = menu_item_enabled(
+            ui,
+            "ctx_select_all",
+            if zh { "全选" } else { "Select All" },
+            "Ctrl+A",
+            menu_w,
+            has_text,
+        );
+
+        if can_undo && undo_resp.clicked() {
+            if let Some((new_range, new_text)) = undoer.undo(&current).cloned() {
+                let mut state = output.state.clone();
+                state.set_undoer(undoer);
+                state.cursor.set_char_range(Some(new_range));
+                state.store(&ctx, widget_id);
+                if *text != new_text {
+                    *text = new_text;
+                    outcome.changed = true;
+                }
+                outcome.cursor = Some(new_range.primary.index);
+            }
+            ctx.memory_mut(|m| m.request_focus(widget_id));
+            ctx.request_repaint();
+            ui.close_menu();
+        } else if can_redo && redo_resp.clicked() {
+            if let Some((new_range, new_text)) = undoer.redo(&current).cloned() {
+                let mut state = output.state.clone();
+                state.set_undoer(undoer);
+                state.cursor.set_char_range(Some(new_range));
+                state.store(&ctx, widget_id);
+                if *text != new_text {
+                    *text = new_text;
+                    outcome.changed = true;
+                }
+                outcome.cursor = Some(new_range.primary.index);
+            }
+            ctx.memory_mut(|m| m.request_focus(widget_id));
+            ctx.request_repaint();
+            ui.close_menu();
+        } else if !password && has_selection && cut_resp.clicked() {
+            let start_b = byte_index_at_char(text, start_char);
+            let end_b = byte_index_at_char(text, end_char);
+            if start_b < end_b {
+                ctx.copy_text(text[start_b..end_b].to_string());
+                undoer.add_undo(&current);
+                text.replace_range(start_b..end_b, "");
+                let new_range =
+                    egui::text::CCursorRange::one(egui::text::CCursor::new(start_char));
+                let mut state = output.state.clone();
+                state.set_undoer(undoer);
+                state.cursor.set_char_range(Some(new_range));
+                state.store(&ctx, widget_id);
+                outcome.changed = true;
+                outcome.cursor = Some(start_char);
+            }
+            ctx.memory_mut(|m| m.request_focus(widget_id));
+            ctx.request_repaint();
+            ui.close_menu();
+        } else if !password && has_selection && copy_resp.clicked() {
+            let start_b = byte_index_at_char(text, start_char);
+            let end_b = byte_index_at_char(text, end_char);
+            if start_b < end_b {
+                ctx.copy_text(text[start_b..end_b].to_string());
+            }
+            ctx.memory_mut(|m| m.request_focus(widget_id));
+            ui.close_menu();
+        } else if paste_resp.clicked() {
+            if cursor_opt.is_none() {
+                let mut state = output.state.clone();
+                state.cursor.set_char_range(Some(cursor));
+                state.store(&ctx, widget_id);
+                outcome.cursor = Some(cursor.primary.index);
+            }
+            ctx.memory_mut(|m| m.request_focus(widget_id));
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            ctx.request_repaint();
+            ui.close_menu();
+        } else if has_text && select_all_resp.clicked() {
+            let new_range = egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(char_count),
+            );
+            let mut state = output.state.clone();
+            state.cursor.set_char_range(Some(new_range));
+            state.store(&ctx, widget_id);
+            outcome.cursor = Some(char_count);
+            ctx.memory_mut(|m| m.request_focus(widget_id));
+            ctx.request_repaint();
+            ui.close_menu();
+        }
+    });
+    outcome
+}
+
+pub fn copy_context_menu(response: &Response, text: &str, zh: bool) {
+    let menu_w = 112.0;
+    let can_copy = !text.trim().is_empty();
+    response.context_menu(|ui| {
+        ui.set_width(menu_w);
+        ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
+        if can_copy
+            && menu_item_enabled(
+                ui,
+                "ctx_copy_text",
+                if zh { "复制" } else { "Copy" },
+                "",
+                menu_w,
+                can_copy,
+            )
+            .clicked()
+        {
+            ui.ctx().copy_text(text.to_string());
+            ui.close_menu();
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::byte_index_at_char;
+
+    #[test]
+    fn byte_index_at_char_handles_utf8_and_bounds() {
+        let text = "a你b好";
+        assert_eq!(byte_index_at_char(text, 0), 0);
+        assert_eq!(byte_index_at_char(text, 1), 1);
+        assert_eq!(byte_index_at_char(text, 2), 4);
+        assert_eq!(byte_index_at_char(text, 3), 5);
+        assert_eq!(byte_index_at_char(text, 4), text.len());
+        assert_eq!(byte_index_at_char(text, 99), text.len());
+    }
 }
 
 pub fn input_frame<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {

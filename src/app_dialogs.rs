@@ -2,7 +2,7 @@ fn format_audit_time(ts: u64) -> String {
     storage::format_local_time(ts)
 }
 
-fn audit_section(ui: &mut Ui, title: &str, body: &str, p: theme::Palette) {
+fn audit_section(ui: &mut Ui, title: &str, body: &str, p: theme::Palette, zh: bool) {
     ui.label(
         RichText::new(title)
             .size(11.5)
@@ -16,7 +16,7 @@ fn audit_section(ui: &mut Ui, title: &str, body: &str, p: theme::Palette) {
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.add(
+            let label_resp = ui.add(
                 egui::Label::new(
                     RichText::new(if body.is_empty() { "—" } else { body })
                         .monospace()
@@ -24,8 +24,10 @@ fn audit_section(ui: &mut Ui, title: &str, body: &str, p: theme::Palette) {
                         .color(p.fg)
                         .line_height(Some(11.5 * 1.55)),
                 )
-                .wrap(),
+                .wrap()
+                .sense(Sense::click()),
             );
+            theme::copy_context_menu(&label_resp, body, zh);
         });
     ui.add_space(9.0);
 }
@@ -110,16 +112,21 @@ impl App {
 
                         ui.label(RichText::new(if zh { "接口地址" } else { "Endpoint" }).size(12.0).color(label_color));
                         theme::input_frame(ui, |ui| {
-                            let resp = ui.add(
-                                TextEdit::singleline(&mut self.settings_draft.base_url)
-                                    .frame(false)
-                                    .margin(Margin::ZERO)
-                                    .font(input_font.clone())
-                                    .text_color(p.fg)
-                                    .desired_width(f32::INFINITY),
+                            let output = TextEdit::singleline(&mut self.settings_draft.base_url)
+                                .frame(false)
+                                .margin(Margin::ZERO)
+                                .font(input_font.clone())
+                                .text_color(p.fg)
+                                .desired_width(f32::INFINITY)
+                                .show(ui);
+                            theme::text_edit_context_menu(
+                                &output,
+                                &mut self.settings_draft.base_url,
+                                zh,
+                                false,
                             );
                             if focus_url {
-                                resp.request_focus();
+                                output.response.request_focus();
                                 focus_url = false;
                             }
                         });
@@ -127,13 +134,18 @@ impl App {
 
                         ui.label(RichText::new(if zh { "模型" } else { "Model" }).size(12.0).color(label_color));
                         theme::input_frame(ui, |ui| {
-                            ui.add(
-                                TextEdit::singleline(&mut self.settings_draft.model)
-                                    .frame(false)
-                                    .margin(Margin::ZERO)
-                                    .font(input_font.clone())
-                                    .text_color(p.fg)
-                                    .desired_width(f32::INFINITY),
+                            let output = TextEdit::singleline(&mut self.settings_draft.model)
+                                .frame(false)
+                                .margin(Margin::ZERO)
+                                .font(input_font.clone())
+                                .text_color(p.fg)
+                                .desired_width(f32::INFINITY)
+                                .show(ui);
+                            theme::text_edit_context_menu(
+                                &output,
+                                &mut self.settings_draft.model,
+                                zh,
+                                false,
                             );
                         });
                         ui.add_space(7.0);
@@ -147,16 +159,16 @@ impl App {
                             "Saved — leave empty to keep it".to_string()
                         };
                         theme::input_frame(ui, |ui| {
-                            ui.add(
-                                TextEdit::singleline(&mut self.key_draft)
-                                    .password(true)
-                                    .hint_text(RichText::new(key_hint).color(p.muted))
-                                    .frame(false)
-                                    .margin(Margin::ZERO)
-                                    .font(input_font.clone())
-                                    .text_color(p.fg)
-                                    .desired_width(f32::INFINITY),
-                            );
+                            let output = TextEdit::singleline(&mut self.key_draft)
+                                .password(true)
+                                .hint_text(RichText::new(key_hint).color(p.muted))
+                                .frame(false)
+                                .margin(Margin::ZERO)
+                                .font(input_font.clone())
+                                .text_color(p.fg)
+                                .desired_width(f32::INFINITY)
+                                .show(ui);
+                            theme::text_edit_context_menu(&output, &mut self.key_draft, zh, true);
                         });
                         ui.add_space(7.0);
 
@@ -248,7 +260,7 @@ impl App {
                                 )
                             };
                             theme::input_frame(ui, |ui| {
-                                ui.add(
+                                let output =
                                     TextEdit::multiline(&mut self.settings_draft.extra_instructions)
                                         .desired_rows(2)
                                         .desired_width(f32::INFINITY)
@@ -256,7 +268,13 @@ impl App {
                                         .margin(Margin::ZERO)
                                         .font(input_font.clone())
                                         .text_color(p.fg)
-                                        .layouter(&mut layouter),
+                                        .layouter(&mut layouter)
+                                        .show(ui);
+                                theme::text_edit_context_menu(
+                                    &output,
+                                    &mut self.settings_draft.extra_instructions,
+                                    zh,
+                                    false,
                                 );
                             });
                         }
@@ -299,16 +317,21 @@ impl App {
                                 )
                             };
                             theme::input_frame(ui, |ui| {
-                                ui.add(
-                                    TextEdit::multiline(&mut self.settings_system_buf)
-                                        .desired_rows(11)
-                                        .desired_width(f32::INFINITY)
-                                        .frame(false)
-                                        .margin(Margin::ZERO)
-                                        .font(FontId::monospace(12.0))
-                                        .text_color(p.fg)
-                                        .layouter(&mut layouter),
-                                )
+                                let output = TextEdit::multiline(&mut self.settings_system_buf)
+                                    .desired_rows(11)
+                                    .desired_width(f32::INFINITY)
+                                    .frame(false)
+                                    .margin(Margin::ZERO)
+                                    .font(FontId::monospace(12.0))
+                                    .text_color(p.fg)
+                                    .layouter(&mut layouter)
+                                    .show(ui);
+                                theme::text_edit_context_menu(
+                                    &output,
+                                    &mut self.settings_system_buf,
+                                    zh,
+                                    false,
+                                );
                             });
                         }
                         ui.add_space(2.0);
@@ -344,15 +367,20 @@ impl App {
                                 )
                             };
                             theme::input_frame(ui, |ui| {
-                                ui.add(
-                                    TextEdit::multiline(&mut self.settings_glossary)
-                                        .desired_rows(3)
-                                        .desired_width(f32::INFINITY)
-                                        .frame(false)
-                                        .margin(Margin::ZERO)
-                                        .font(input_font.clone())
-                                        .text_color(p.fg)
-                                        .layouter(&mut layouter),
+                                let output = TextEdit::multiline(&mut self.settings_glossary)
+                                    .desired_rows(3)
+                                    .desired_width(f32::INFINITY)
+                                    .frame(false)
+                                    .margin(Margin::ZERO)
+                                    .font(input_font.clone())
+                                    .text_color(p.fg)
+                                    .layouter(&mut layouter)
+                                    .show(ui);
+                                theme::text_edit_context_menu(
+                                    &output,
+                                    &mut self.settings_glossary,
+                                    zh,
+                                    false,
                                 );
                             });
                         }
@@ -841,18 +869,21 @@ impl App {
                                                             if zh { "系统提示词" } else { "SYSTEM PROMPT" },
                                                             &entry.system,
                                                             p,
+                                                            zh,
                                                         );
                                                         audit_section(
                                                             ui,
                                                             if zh { "用户消息" } else { "USER MESSAGE" },
                                                             &entry.user,
                                                             p,
+                                                            zh,
                                                         );
                                                         audit_section(
                                                             ui,
                                                             if zh { "模型返回" } else { "RESPONSE" },
                                                             &entry.response,
                                                             p,
+                                                            zh,
                                                         );
                                                     }
                                                 });

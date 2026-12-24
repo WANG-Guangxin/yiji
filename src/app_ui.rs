@@ -645,19 +645,16 @@ impl App {
         let sorted = cursor.sorted();
         let start_char = sorted[0].index.min(tab.content.chars().count());
         let end_char = sorted[1].index.min(tab.content.chars().count());
-        let byte_at = |text: &str, char_idx: usize| -> usize {
-            text.char_indices()
-                .nth(char_idx)
-                .map(|(b, _)| b)
-                .unwrap_or(text.len())
-        };
-        let start_b = byte_at(&tab.content, start_char);
-        let end_b = byte_at(&tab.content, end_char);
+        let start_b = theme::byte_index_at_char(&tab.content, start_char);
+        let end_b = theme::byte_index_at_char(&tab.content, end_char);
         if start_b < end_b {
             ctx.copy_text(tab.content[start_b..end_b].to_string());
         }
         if cut && start_b < end_b {
             let new_range = egui::text::CCursorRange::one(egui::text::CCursor::new(start_char));
+            let mut undoer = state.undoer();
+            undoer.add_undo(&(cursor, tab.content.clone()));
+            state.set_undoer(undoer);
             if let Some(tab) = self.tabs.get_mut(self.active) {
                 tab.content.replace_range(start_b..end_b, "");
                 tab.dirty = true;
@@ -812,6 +809,51 @@ impl App {
                                     .wrap()
                                     .sense(Sense::click());
                                     let response = ui.add(label);
+                                    let can_copy = !text.trim().is_empty();
+                                    let has_multiple = blocks.len() > 1;
+                                    response.context_menu(|ui| {
+                                        let menu_w = 132.0;
+                                        ui.set_width(menu_w);
+                                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
+                                        if can_copy
+                                            && theme::menu_item_enabled(
+                                                ui,
+                                                "ctx_copy_block",
+                                                if zh { "复制" } else { "Copy" },
+                                                "",
+                                                menu_w,
+                                                can_copy,
+                                            )
+                                            .clicked()
+                                        {
+                                            ui.ctx().copy_text(text.to_string());
+                                            ui.close_menu();
+                                        }
+                                        if has_multiple {
+                                            let can_copy_all = blocks
+                                                .iter()
+                                                .any(|b| !b.display_text().trim().is_empty());
+                                            if can_copy_all
+                                                && theme::menu_item_enabled(
+                                                    ui,
+                                                    "ctx_copy_all_blocks",
+                                                    if zh { "复制全部" } else { "Copy All" },
+                                                    "",
+                                                    menu_w,
+                                                    can_copy_all,
+                                                )
+                                                .clicked()
+                                            {
+                                                let all = blocks
+                                                    .iter()
+                                                    .map(PanelBlock::display_text)
+                                                    .collect::<Vec<_>>()
+                                                    .join("\n\n");
+                                                ui.ctx().copy_text(all);
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    });
                                     if matches!(block.state, BlockUiState::Error) {
                                         paint_dotted_underline(ui, response.rect, p.muted);
                                         let hovered = response.clone().on_hover_text(
@@ -936,24 +978,25 @@ impl App {
                                     };
                                     let resp = theme::input_frame(ui, |ui| {
                                         ui.set_width(220.0);
-                                        ui.add(
-                                            TextEdit::singleline(&mut find_query)
-                                                .id(input_id)
-                                                .frame(false)
-                                                .margin(Margin::ZERO)
-                                                .font(FontId::proportional(12.0))
-                                                .text_color(p.fg)
-                                                .hint_text(RichText::new(if zh { "查找" } else { "Find" }).size(12.0).color(p.muted))
-                                                .desired_width(f32::INFINITY)
-                                                .layouter(&mut layouter),
-                                        )
+                                        let output = TextEdit::singleline(&mut find_query)
+                                            .id(input_id)
+                                            .frame(false)
+                                            .margin(Margin::ZERO)
+                                            .font(FontId::proportional(12.0))
+                                            .text_color(p.fg)
+                                            .hint_text(RichText::new(if zh { "查找" } else { "Find" }).size(12.0).color(p.muted))
+                                            .desired_width(f32::INFINITY)
+                                            .layouter(&mut layouter)
+                                            .show(ui);
+                                        let menu = theme::text_edit_context_menu(&output, &mut find_query, zh, false);
+                                        (output.response, menu.changed)
                                     });
-                                    let input_resp = resp.inner;
+                                    let (input_resp, menu_changed) = resp.inner;
                                     if find_focus {
                                         input_resp.request_focus();
                                         find_focus = false;
                                     }
-                                    if input_resp.changed() {
+                                    if input_resp.changed() || menu_changed {
                                         query_changed = true;
                                     }
                                     let count_text = if find_query.is_empty() {
@@ -1059,6 +1102,7 @@ impl App {
                     let focus_editor_after_show = pending_focus_editor;
                     pending_focus_editor = false;
 
+                    let min_editor_h = (ui.available_height() - 174.0).max(0.0);
                     let mut scroll = ScrollArea::vertical()
                         .id_salt(("editor_scroll", tab.id))
                         .auto_shrink([false, false]);
@@ -1108,11 +1152,14 @@ impl App {
                                     .id(editor_id)
                                     .font(FontId::proportional(font_size))
                                     .desired_width(f32::INFINITY)
+                                    .min_size(egui::vec2(0.0, min_editor_h))
                                     .frame(false)
                                     .margin(Margin::ZERO)
                                     .layouter(&mut layouter)
                                     .lock_focus(true)
                                     .show(ui);
+                                let menu_outcome =
+                                    theme::text_edit_context_menu(&output, &mut tab.content, zh, false);
                                 if focus_editor_after_show {
                                     output.response.request_focus();
                                 }
@@ -1187,12 +1234,14 @@ impl App {
                                         )
                                     })
                                 });
-                                if has_focus
+                                if (has_focus
                                     && (output.response.changed()
                                         || output.response.clicked()
                                         || output.response.dragged()
                                         || cursor_moved
-                                        || key_or_text)
+                                        || key_or_text))
+                                    || menu_outcome.changed
+                                    || menu_outcome.cursor.is_some()
                                 {
                                     caret_activity = now;
                                 }
@@ -1222,22 +1271,26 @@ impl App {
                                 }
                                 // TS editor content padding-bottom: 140px (26 + 114).
                                 ui.add_space(114.0);
-                                output
+                                (output, menu_outcome)
                             })
                             .inner;
-                        edit_response = Some(text_edit.response.changed());
-                        if let Some(range) = text_edit.cursor_range {
+                        edit_response = Some(text_edit.0.response.changed() || text_edit.1.changed);
+                        if let Some(cursor) = text_edit.1.cursor {
+                            cursor_value = cursor;
+                        } else if let Some(range) = text_edit.0.cursor_range {
                             cursor_value = range.primary.ccursor.index;
                         }
                         for &(start, end) in &blocks_meta {
-                            let top = text_edit.galley_pos.y
+                            let top = text_edit.0.galley_pos.y
                                 + text_edit
+                                    .0
                                     .galley
                                     .pos_from_ccursor(egui::text::CCursor::new(start))
                                     .min
                                     .y;
-                            let bottom = text_edit.galley_pos.y
+                            let bottom = text_edit.0.galley_pos.y
                                 + text_edit
+                                    .0
                                     .galley
                                     .pos_from_ccursor(egui::text::CCursor::new(end))
                                     .max
