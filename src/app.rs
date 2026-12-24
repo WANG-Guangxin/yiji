@@ -12,6 +12,7 @@ use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Rect, RichText,
     ScrollArea, Sense, Stroke, TextEdit, Ui,
 };
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -70,6 +71,7 @@ pub struct Tab {
     pub path: Option<PathBuf>,
     pub name: String,
     pub content: String,
+    pub rev: u64,
     pub eol_crlf: bool,
     pub dirty: bool,
     pub scroll_offset: f32,
@@ -138,6 +140,8 @@ pub struct App {
     pub api_key: String,
     pub cache: Arc<Mutex<BlockCache>>,
     pub audit: Arc<Mutex<AuditLog>>,
+    pub http_client: reqwest::blocking::Client,
+    pub no_include_usage: Arc<Mutex<HashSet<String>>>,
     pub panel_visible: bool,
     pub panel_blocks: Vec<PanelBlock>,
     pub panel_message: String,
@@ -176,6 +180,10 @@ pub struct App {
     pub find_focus: bool,
     pub find_jump: Option<i32>,
     pub find_current: usize,
+    pub find_cache_tab: u64,
+    pub find_cache_rev: u64,
+    pub find_cache_query: String,
+    pub find_cache_matches: Vec<(usize, usize)>,
     pub toast: Option<(String, Instant)>,
     pub lang: Lang,
     pub font_size: f32,
@@ -200,6 +208,11 @@ impl App {
         let api_key = storage::load_key();
         let cache = Arc::new(Mutex::new(BlockCache::load()));
         let audit = Arc::new(Mutex::new(AuditLog::new()));
+        let http_client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(90))
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new());
+        let no_include_usage = Arc::new(Mutex::new(HashSet::new()));
         let saved = storage::load_session();
         let lang = match saved.ui.lang.as_deref() {
             Some("zh-CN") | Some("zh") => Lang::Zh,
@@ -217,6 +230,8 @@ impl App {
             api_key,
             cache,
             audit,
+            http_client,
+            no_include_usage,
             panel_visible: false,
             panel_blocks: Vec::new(),
             panel_message: String::new(),
@@ -254,6 +269,10 @@ impl App {
             find_focus: false,
             find_jump: None,
             find_current: 0,
+            find_cache_tab: 0,
+            find_cache_rev: 0,
+            find_cache_query: String::new(),
+            find_cache_matches: Vec::new(),
             toast: None,
             lang,
             font_size: saved.ui.font_size.clamp(10.0, 30.0),
@@ -305,6 +324,7 @@ impl App {
             path: None,
             name,
             content: String::new(),
+            rev: 0,
             eol_crlf: false,
             dirty: false,
             scroll_offset: 0.0,
@@ -378,6 +398,7 @@ impl App {
             path: Some(stored.clone()),
             name: file.name,
             content: file.content,
+            rev: 0,
             eol_crlf: file.crlf,
             dirty: false,
             scroll_offset: 0.0,
@@ -596,8 +617,10 @@ impl App {
             text,
             self.config.clone(),
             self.api_key.clone(),
+            self.http_client.clone(),
             Arc::clone(&self.cache),
             Arc::clone(&self.audit),
+            Arc::clone(&self.no_include_usage),
         );
         self.translation = Some(ActiveTranslation { doc_id, rx, cancel });
     }
@@ -863,15 +886,20 @@ impl App {
             self.translation = None;
         }
         if self.panel_visible {
-            ctx.request_repaint_after(Duration::from_millis(50));
+            if self.translation.is_some() {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
             if let Some(at) = self.retranslate_at {
-                if Instant::now() >= at {
+                let now = Instant::now();
+                if now >= at {
                     let current = self.active_tab().map(|t| t.content.clone()).unwrap_or_default();
                     if self.retranslate_force || current != self.last_translated_content {
                         self.start_translation();
                     } else {
                         self.retranslate_at = None;
                     }
+                } else {
+                    ctx.request_repaint_after(at.duration_since(now));
                 }
             }
         }
@@ -1148,13 +1176,19 @@ impl eframe::App for App {
         }
 
         if let Some(at) = self.session_save_at {
-            if Instant::now().duration_since(at) > Duration::from_millis(400) {
+            let elapsed = Instant::now().duration_since(at);
+            if elapsed > Duration::from_millis(400) {
                 self.session_save_at = None;
                 self.save_session_now();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(400).saturating_sub(elapsed));
             }
         }
-        if self.toast.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(60));
+        if let Some((_, at)) = &self.toast {
+            let remaining = Duration::from_millis(3200)
+                .saturating_sub(at.elapsed())
+                .max(Duration::from_millis(16));
+            ctx.request_repaint_after(remaining);
         }
     }
 }
@@ -1195,6 +1229,19 @@ mod parity_tests {
         assert_eq!(&text[matches[1].0..matches[1].1], "hello");
         assert_eq!(&text[matches[2].0..matches[2].1], "HELLO");
         assert!(find_matches(text, "不存在").is_empty());
+        assert!(find_matches(text, "").is_empty());
+
+        let non_overlapping = "aaaa";
+        assert_eq!(find_matches(non_overlapping, "aa"), vec![(0, 2), (2, 4)]);
+
+        let unicode = "Über über 世世界";
+        let u_matches = find_matches(unicode, "über");
+        assert_eq!(u_matches.len(), 2);
+        assert_eq!(&unicode[u_matches[0].0..u_matches[0].1], "Über");
+        assert_eq!(&unicode[u_matches[1].0..u_matches[1].1], "über");
+        let cjk = find_matches(unicode, "世界");
+        assert_eq!(cjk.len(), 1);
+        assert_eq!(&unicode[cjk[0].0..cjk[0].1], "世界");
     }
 
     #[test]

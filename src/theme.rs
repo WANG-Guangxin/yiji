@@ -210,7 +210,13 @@ pub fn layout_text_ranges(
         ..Default::default()
     };
     let mut pos = 0usize;
-    for &(start, end) in ranges {
+    let text_len = text.len();
+    for &(raw_start, raw_end) in ranges {
+        let start = raw_start.min(text_len);
+        let end = raw_end.min(text_len);
+        if !text.is_char_boundary(start) || !text.is_char_boundary(end) || end <= start {
+            continue;
+        }
         if start > pos {
             job.sections.push(egui::text::LayoutSection {
                 leading_space: 0.0,
@@ -218,12 +224,13 @@ pub fn layout_text_ranges(
                 format: base.clone(),
             });
         }
+        let start = start.max(pos);
         if end > start {
             let mut fmt = base.clone();
             fmt.background = bg;
             job.sections.push(egui::text::LayoutSection {
                 leading_space: 0.0,
-                byte_range: start.max(pos)..end,
+                byte_range: start..end,
                 format: fmt,
             });
         }

@@ -1,6 +1,6 @@
 use crate::storage::{AuditEntry, AuditLog, BlockCache, Config, GlossaryEntry, now_ms};
 use sha2::{Digest, Sha256};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc::{self, Receiver, Sender}};
@@ -67,8 +67,45 @@ pub enum TranslateEvent {
     Complete { doc_id: u64, cancelled: bool, errors: usize },
 }
 
-/// Split plain text into paragraphs separated by blank lines, keeping 1-based
-/// line ranges and character offsets for source/translation scroll anchors.
+fn parse_fence_open(line: &str) -> Option<(char, usize)> {
+    let bytes = line.as_bytes();
+    let mut lead = 0usize;
+    while lead < bytes.len() && bytes[lead] == b' ' && lead < 3 {
+        lead += 1;
+    }
+    let ch = *bytes.get(lead)?;
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let mut count = 0usize;
+    while lead + count < bytes.len() && bytes[lead + count] == ch {
+        count += 1;
+    }
+    if count < 3 {
+        return None;
+    }
+    if ch == b'`' && line[lead + count..].contains('`') {
+        return None;
+    }
+    Some((ch as char, count))
+}
+
+fn is_fence_close(line: &str, fence_char: char, min_len: usize) -> bool {
+    let bytes = line.as_bytes();
+    let mut lead = 0usize;
+    while lead < bytes.len() && bytes[lead] == b' ' && lead < 3 {
+        lead += 1;
+    }
+    let target = fence_char as u8;
+    let mut count = 0usize;
+    while lead + count < bytes.len() && bytes[lead + count] == target {
+        count += 1;
+    }
+    count >= min_len && line[lead + count..].trim().is_empty()
+}
+
+/// Split plain text into paragraphs separated by blank lines while keeping
+/// fenced code blocks (including blank lines inside them) intact.
 pub fn split_paragraphs(source: &str) -> Vec<Block> {
     let mut lines: Vec<(&str, usize)> = Vec::new();
     let mut char_offset = 0usize;
@@ -79,7 +116,10 @@ pub fn split_paragraphs(source: &str) -> Vec<Block> {
 
     let mut blocks = Vec::new();
     let mut start: Option<usize> = None;
-    let flush = |blocks: &mut Vec<Block>, start: usize, end: usize| {
+    let mut fence: Option<(char, usize)> = None;
+    let mut pure_fence = false;
+    let mut closed_fence_in_block = false;
+    let flush = |blocks: &mut Vec<Block>, start: usize, end: usize, is_pure_fence: bool| {
         let text = lines[start..end]
             .iter()
             .map(|(line, _)| *line)
@@ -94,30 +134,68 @@ pub fn split_paragraphs(source: &str) -> Vec<Block> {
             end_line: end,
             char_start,
             char_end,
-            translatable: !text.trim().is_empty(),
+            translatable: !is_pure_fence && !text.trim().is_empty(),
             text,
         });
     };
 
     for index in 0..lines.len() {
-        if lines[index].0.trim().is_empty() {
-            if let Some(s) = start.take() {
-                flush(&mut blocks, s, index);
+        let line = lines[index].0;
+        if let Some((fc, flen)) = fence {
+            if is_fence_close(line, fc, flen) {
+                fence = None;
+                closed_fence_in_block = true;
             }
-        } else if start.is_none() {
+            continue;
+        }
+        if line.trim().is_empty() {
+            if let Some(s) = start.take() {
+                flush(&mut blocks, s, index, pure_fence);
+                pure_fence = false;
+                closed_fence_in_block = false;
+            }
+            continue;
+        }
+        if start.is_none() {
             start = Some(index);
+            closed_fence_in_block = false;
+            if let Some(open) = parse_fence_open(line) {
+                fence = Some(open);
+                pure_fence = true;
+            } else {
+                pure_fence = false;
+            }
+        } else if let Some(open) = parse_fence_open(line) {
+            fence = Some(open);
+            pure_fence = false;
+        } else if closed_fence_in_block {
+            pure_fence = false;
         }
     }
     if let Some(s) = start.take() {
-        flush(&mut blocks, s, lines.len());
+        flush(&mut blocks, s, lines.len(), pure_fence);
     }
     blocks
 }
 
+fn is_east_asian_script(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x1100..=0x11ff
+            | 0x3040..=0x30ff
+            | 0x3100..=0x312f
+            | 0x3130..=0x318f
+            | 0x31f0..=0x31ff
+            | 0x3400..=0x9fff
+            | 0xac00..=0xd7af
+            | 0xf900..=0xfaff
+            | 0x20000..=0x323af
+    )
+}
+
 pub fn needs_translation(text: &str, target_lang: &str) -> bool {
     if target_lang.to_ascii_lowercase().starts_with("english") {
-        text.chars().any(|c| ('\u{3400}'..='\u{9fff}').contains(&c)
-            || ('\u{f900}'..='\u{faff}').contains(&c))
+        text.chars().any(is_east_asian_script)
     } else {
         !text.trim().is_empty()
     }
@@ -231,83 +309,192 @@ fn find_next(input: &str, from: usize, needle: &str) -> Option<usize> {
     input[from..].find(needle).map(|offset| from + offset)
 }
 
-fn find_before_newline(input: &str, from: usize, ch: char) -> Option<usize> {
-    input[from..].char_indices().find_map(|(offset, c)| {
-        if c == '\n' {
-            None
-        } else if c == ch {
-            Some(from + offset)
-        } else {
-            None
-        }
-    })
-}
-
-fn mask_fenced(input: &str, mut start: usize, _values: &mut Vec<String>) -> Option<(usize, usize)> {
+fn make_sentinel(input: &str) -> (String, String) {
+    let mut n = 0usize;
     loop {
-        let open = find_next(input, start, "```")?;
-        let content_start = open + 3;
-        if let Some(close) = find_next(input, content_start, "```") {
-            return Some((open, close + 3));
+        let open = format!("\u{e000}Y{n}:");
+        let close = format!(":{n}Y\u{e001}");
+        if !input.contains(&open) && !input.contains(&close) {
+            return (open, close);
         }
-        start = input[open..].char_indices().nth(1).map(|(i, _)| open + i).unwrap_or(input.len());
-        if start >= input.len() {
-            return None;
-        }
+        n += 1;
     }
 }
 
-pub fn mask(input: &str) -> MaskResult {
-    let mut values: Vec<String> = Vec::new();
+fn find_temp_placeholder(text: &str, from: usize, open: &str, close: &str) -> Option<(usize, usize, usize)> {
+    let rel = text[from..].find(open)?;
+    let start = from + rel;
+    let digits_start = start + open.len();
+    let end_rel = text[digits_start..].find(close)?;
+    let digits_end = digits_start + end_rel;
+    let index = text[digits_start..digits_end].parse::<usize>().ok()?;
+    Some((start, digits_end + close.len(), index))
+}
 
-    // Fenced code first: its content may contain anything, including backticks.
-    let mut text = {
-        let mut cursor = 0usize;
-        let mut out = String::with_capacity(input.len());
-        while let Some((start, end)) = mask_fenced(input, cursor, &mut values) {
-            out.push_str(&input[cursor..start]);
-            let index = values.len();
-            values.push(input[start..end].to_string());
-            out.push_str(&placeholder(index));
-            cursor = end;
+fn expand_temp_placeholders(text: &str, values: &[String], open: &str, close: &str) -> String {
+    if !text.contains(open) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while let Some((start, end, index)) = find_temp_placeholder(text, cursor, open, close) {
+        out.push_str(&text[cursor..start]);
+        if let Some(value) = values.get(index) {
+            out.push_str(value);
+        } else {
+            out.push_str(&text[start..end]);
         }
-        out.push_str(&input[cursor..]);
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn find_matching_backticks(text: &str, from: usize, tick_len: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut pos = from;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'\n' => return None,
+            b'`' => {
+                let mut run = 0usize;
+                while pos + run < bytes.len() && bytes[pos + run] == b'`' {
+                    run += 1;
+                }
+                if run == tick_len {
+                    return Some(pos + run);
+                }
+                pos += run;
+            }
+            _ => pos += 1,
+        }
+    }
+    None
+}
+
+fn find_balanced_link_end(text: &str, from: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (offset, c) in text[from..].char_indices() {
+        match c {
+            '\n' => return None,
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    return Some(from + offset);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_tag_end(text: &str, from: usize) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    for (offset, c) in text[from..].char_indices() {
+        if c == '\n' {
+            return None;
+        }
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+        } else if c == '"' || c == '\'' {
+            quote = Some(c);
+        } else if c == '>' {
+            return Some(from + offset);
+        }
+    }
+    None
+}
+
+pub fn mask(input: &str) -> MaskResult {
+    let (sent_open, sent_close) = make_sentinel(input);
+    let temp = |index: usize| format!("{sent_open}{index}{sent_close}");
+    let mut raw_values: Vec<String> = Vec::new();
+    let push_value = |values: &mut Vec<String>, slice: &str| -> String {
+        let expanded = expand_temp_placeholders(slice, values, &sent_open, &sent_close);
+        let index = values.len();
+        values.push(expanded);
+        temp(index)
+    };
+
+    // Fenced code blocks first (``` or ~~~), preserving blank lines inside them.
+    let mut text = {
+        let mut out = String::with_capacity(input.len());
+        let mut fence: Option<(char, usize)> = None;
+        let mut fence_buf = String::new();
+        for segment in input.split_inclusive('\n') {
+            let line = segment.strip_suffix('\n').unwrap_or(segment);
+            if let Some((fc, flen)) = fence {
+                if is_fence_close(line, fc, flen) {
+                    fence_buf.push_str(line);
+                    out.push_str(&push_value(&mut raw_values, &fence_buf));
+                    fence_buf.clear();
+                    if segment.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    fence = None;
+                } else {
+                    fence_buf.push_str(segment);
+                }
+                continue;
+            }
+            if let Some(open) = parse_fence_open(line) {
+                fence = Some(open);
+                fence_buf.clear();
+                fence_buf.push_str(segment);
+            } else {
+                out.push_str(segment);
+            }
+        }
+        if fence.is_some() && !fence_buf.is_empty() {
+            let had_nl = fence_buf.ends_with('\n');
+            if had_nl {
+                fence_buf.pop();
+            }
+            out.push_str(&push_value(&mut raw_values, &fence_buf));
+            if had_nl {
+                out.push('\n');
+            }
+        }
         out
     };
 
-    // Inline code spans.
+    // Inline code spans (supporting multi-backtick runs like `` `code` ``).
     text = {
         let mut cursor = 0usize;
         let mut out = String::with_capacity(text.len());
         while let Some(open) = find_next(&text, cursor, "`") {
             out.push_str(&text[cursor..open]);
-            if let Some(close) = find_before_newline(&text, open + 1, '`') {
-                let index = values.len();
-                values.push(text[open..=close].to_string());
-                out.push_str(&placeholder(index));
-                cursor = close + 1;
+            let bytes = text.as_bytes();
+            let mut tick_len = 0usize;
+            while open + tick_len < bytes.len() && bytes[open + tick_len] == b'`' {
+                tick_len += 1;
+            }
+            if let Some(close) = find_matching_backticks(&text, open + tick_len, tick_len) {
+                out.push_str(&push_value(&mut raw_values, &text[open..close]));
+                cursor = close;
             } else {
-                out.push('`');
-                cursor = open + 1;
+                out.push_str(&text[open..open + tick_len]);
+                cursor = open + tick_len;
             }
         }
         out.push_str(&text[cursor..]);
         out
     };
 
-    // Link and image targets: keep the visible text translatable, mask only the URL part.
+    // Link and image targets: keep the visible text translatable, mask balanced URL targets.
     text = {
         let mut out = String::with_capacity(text.len());
         let mut cursor = 0usize;
         while let Some(open) = find_next(&text, cursor, "](") {
             let url_start = open + 2;
-            let found = find_before_newline(&text, url_start, ')');
-            match found {
+            match find_balanced_link_end(&text, url_start) {
                 Some(close) => {
                     out.push_str(&text[cursor..url_start]);
-                    let index = values.len();
-                    values.push(text[url_start..close].to_string());
-                    out.push_str(&placeholder(index));
+                    out.push_str(&push_value(&mut raw_values, &text[url_start..close]));
                     out.push(')');
                     cursor = close + 1;
                 }
@@ -321,7 +508,7 @@ pub fn mask(input: &str) -> MaskResult {
         out
     };
 
-    // Bare URLs.
+    // Bare URLs: keep balanced parentheses inside URLs and leave trailing punctuation outside.
     text = {
         let mut cursor = 0usize;
         let mut out = String::with_capacity(text.len());
@@ -340,27 +527,45 @@ pub fn mask(input: &str) -> MaskResult {
             let start = cursor + rel;
             out.push_str(&text[cursor..start]);
             let mut end = start;
+            let mut open_parens = 0usize;
+            let mut close_parens = 0usize;
             for (offset, c) in text[start..].char_indices() {
-                if c.is_whitespace() || matches!(c, ')' | '>' | ']') {
+                if text[start + offset..].starts_with(&sent_open)
+                    || c.is_whitespace()
+                    || matches!(c, '>' | ']')
+                {
                     break;
+                }
+                if c == '(' {
+                    open_parens += 1;
+                } else if c == ')' {
+                    if open_parens > close_parens {
+                        close_parens += 1;
+                    } else {
+                        break;
+                    }
                 }
                 end = start + offset + c.len_utf8();
             }
+            while let Some(last) = text[start..end].chars().last() {
+                if matches!(last, '.' | ',' | ';' | ':' | '!' | '?') {
+                    end -= last.len_utf8();
+                } else {
+                    break;
+                }
+            }
             if end > start {
-                let index = values.len();
-                values.push(text[start..end].to_string());
-                out.push_str(&placeholder(index));
+                out.push_str(&push_value(&mut raw_values, &text[start..end]));
                 cursor = end;
             } else {
                 out.push_str(&text[start..start + 1]);
                 cursor = start + 1;
             }
         }
-        text = out;
-        text
+        out
     };
 
-    // Inline HTML tags.
+    // Inline HTML tags (ignoring `>` inside quoted attributes).
     text = {
         let mut cursor = 0usize;
         let mut out = String::with_capacity(text.len());
@@ -370,11 +575,9 @@ pub fn mask(input: &str) -> MaskResult {
             let after_slash = if matches!(next, Some(b'/')) { bytes.get(open + 2).copied() } else { next };
             let is_tag = after_slash.map(|b| b.is_ascii_alphabetic()).unwrap_or(false);
             if is_tag {
-                if let Some(close) = find_before_newline(&text, open + 1, '>') {
+                if let Some(close) = find_tag_end(&text, open + 1) {
                     out.push_str(&text[cursor..open]);
-                    let index = values.len();
-                    values.push(text[open..=close].to_string());
-                    out.push_str(&placeholder(index));
+                    out.push_str(&push_value(&mut raw_values, &text[open..=close]));
                     cursor = close + 1;
                     continue;
                 }
@@ -387,7 +590,43 @@ pub fn mask(input: &str) -> MaskResult {
         out
     };
 
-    MaskResult { text, values }
+    // Escape any literal ⟦n⟧ already present in source text so it cannot collide with placeholders.
+    if text.contains('⟦') {
+        let mut cursor = 0usize;
+        let mut out = String::with_capacity(text.len());
+        while let Some((start, end, _)) = find_placeholder(&text, cursor) {
+            out.push_str(&text[cursor..start]);
+            out.push_str(&push_value(&mut raw_values, &text[start..end]));
+            cursor = end;
+        }
+        out.push_str(&text[cursor..]);
+        text = out;
+    }
+
+    if raw_values.is_empty() {
+        return MaskResult {
+            text,
+            values: Vec::new(),
+        };
+    }
+
+    // Compact sentinel markers into sequential ⟦0⟧, ⟦1⟧, ... placeholders.
+    let mut values: Vec<String> = Vec::with_capacity(raw_values.len());
+    let mut final_text = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while let Some((start, end, raw_idx)) = find_temp_placeholder(&text, cursor, &sent_open, &sent_close) {
+        final_text.push_str(&text[cursor..start]);
+        let index = values.len();
+        values.push(raw_values[raw_idx].clone());
+        final_text.push_str(&placeholder(index));
+        cursor = end;
+    }
+    final_text.push_str(&text[cursor..]);
+
+    MaskResult {
+        text: final_text,
+        values,
+    }
 }
 
 fn find_placeholder(text: &str, from: usize) -> Option<(usize, usize, String)> {
@@ -739,17 +978,24 @@ fn process_block(
     api_key: &str,
     cache: &Mutex<BlockCache>,
     audit: &Mutex<AuditLog>,
+    no_include_usage: &Mutex<HashSet<String>>,
     tx: &Sender<TranslateEvent>,
     doc_id: u64,
     cancel: &AtomicBool,
     errors: &AtomicUsize,
 ) {
-    const PLACEHOLDER_RULE: &str = "\n6. Your previous attempt lost or reordered ⟦n⟧ placeholders. Copy every placeholder exactly, in its original position.";
+    const PLACEHOLDER_RULE: &str = "\n- Your previous attempt lost or reordered ⟦n⟧ placeholders. Copy every placeholder exactly, in its original position.";
     let masked = mask(&block.text);
     let base_system = build_system_prompt(config, &block.text);
     let mut extra_rules = String::new();
+    let mut placeholder_retry_added = false;
+    let usage_key = format!("{}|{}", endpoint(&config.base_url), config.model);
 
-    let stream_with_fallback = |system: &str, include_usage: bool| {
+    let stream_with_fallback = |system: &str| {
+        let include_usage = !no_include_usage
+            .lock()
+            .ok()
+            .is_some_and(|set| set.contains(&usage_key));
         match stream_once(
             client,
             config,
@@ -762,18 +1008,26 @@ fn process_block(
             cancel,
             include_usage,
         ) {
-            Err(failure) if include_usage && matches!(failure.status, Some(400 | 422)) => stream_once(
-                client,
-                config,
-                api_key,
-                system,
-                &masked.text,
-                tx,
-                doc_id,
-                &block.id,
-                cancel,
-                false,
-            ),
+            Err(failure) if include_usage && matches!(failure.status, Some(400 | 422)) => {
+                let fallback = stream_once(
+                    client,
+                    config,
+                    api_key,
+                    system,
+                    &masked.text,
+                    tx,
+                    doc_id,
+                    &block.id,
+                    cancel,
+                    false,
+                );
+                if fallback.is_ok() {
+                    if let Ok(mut set) = no_include_usage.lock() {
+                        set.insert(usage_key.clone());
+                    }
+                }
+                fallback
+            }
             other => other,
         }
     };
@@ -797,7 +1051,7 @@ fn process_block(
         }
         let system = format!("{base_system}{extra_rules}");
         let started = Instant::now();
-        match stream_with_fallback(&system, true) {
+        match stream_with_fallback(&system) {
             Ok(success) => {
                 if cancel.load(Ordering::SeqCst) {
                     return;
@@ -832,23 +1086,6 @@ fn process_block(
                     return;
                 }
                 let valid = placeholders_intact(&masked.text, &raw);
-                let code = if valid { None } else { Some("placeholders") };
-                if let Ok(mut log) = audit.lock() {
-                    log.record(audit_entry(
-                        if valid { "ok" } else { "error" },
-                        code,
-                        config,
-                        &block,
-                        doc_id,
-                        attempt + 1,
-                        started,
-                        chars,
-                        &system,
-                        &masked.text,
-                        &raw,
-                        success.usage,
-                    ));
-                }
                 if valid {
                     let final_text = restore(&raw, &masked.values).trim().to_string();
                     if final_text.is_empty() {
@@ -865,7 +1102,7 @@ fn process_block(
                                 &system,
                                 &masked.text,
                                 &raw,
-                                None,
+                                success.usage,
                             ));
                         }
                         errors.fetch_add(1, Ordering::SeqCst);
@@ -877,6 +1114,22 @@ fn process_block(
                             code: Some("empty".into()),
                         });
                         return;
+                    }
+                    if let Ok(mut log) = audit.lock() {
+                        log.record(audit_entry(
+                            "ok",
+                            None,
+                            config,
+                            &block,
+                            doc_id,
+                            attempt + 1,
+                            started,
+                            chars,
+                            &system,
+                            &masked.text,
+                            &raw,
+                            success.usage,
+                        ));
                     }
                     if let Ok(mut cache) = cache.lock() {
                         cache.set(key.clone(), final_text.clone());
@@ -890,7 +1143,26 @@ fn process_block(
                     });
                     return;
                 }
-                extra_rules.push_str(PLACEHOLDER_RULE);
+                if let Ok(mut log) = audit.lock() {
+                    log.record(audit_entry(
+                        "error",
+                        Some("placeholders"),
+                        config,
+                        &block,
+                        doc_id,
+                        attempt + 1,
+                        started,
+                        chars,
+                        &system,
+                        &masked.text,
+                        &raw,
+                        success.usage,
+                    ));
+                }
+                if !placeholder_retry_added {
+                    extra_rules.push_str(PLACEHOLDER_RULE);
+                    placeholder_retry_added = true;
+                }
                 if attempt == 2 {
                     errors.fetch_add(1, Ordering::SeqCst);
                     let _ = tx.send(TranslateEvent::Block {
@@ -943,13 +1215,16 @@ fn process_block(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_translation(
     doc_id: u64,
     text: String,
     mut config: Config,
     api_key: String,
+    client: reqwest::blocking::Client,
     cache: Arc<Mutex<BlockCache>>,
     audit: Arc<Mutex<AuditLog>>,
+    no_include_usage: Arc<Mutex<HashSet<String>>>,
 ) -> (Receiver<TranslateEvent>, Arc<AtomicBool>) {
     config.normalize();
     let (tx, rx) = mpsc::channel();
@@ -1023,13 +1298,10 @@ pub fn spawn_translation(
 
         let queue = Arc::new(Mutex::new(misses));
         let errors = Arc::new(AtomicUsize::new(0));
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(90))
-            .build()
-            .unwrap_or_else(|_| reqwest::blocking::Client::new());
         let config = Arc::new(config);
         let cache = Arc::clone(&cache);
         let audit = Arc::clone(&audit);
+        let no_include_usage = Arc::clone(&no_include_usage);
         let workers = config.concurrency.clamp(1, 8);
         let mut handles = Vec::new();
         for _ in 0..workers {
@@ -1040,6 +1312,7 @@ pub fn spawn_translation(
             let key = api_key.clone();
             let cache = Arc::clone(&cache);
             let audit = Arc::clone(&audit);
+            let no_include_usage = Arc::clone(&no_include_usage);
             let errors = Arc::clone(&errors);
             let client = client.clone();
             handles.push(thread::spawn(move || loop {
@@ -1058,6 +1331,7 @@ pub fn spawn_translation(
                     &key,
                     &cache,
                     &audit,
+                    &no_include_usage,
                     &tx,
                     doc_id,
                     &cancel,

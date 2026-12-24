@@ -23,8 +23,47 @@ fn ignores_blank_lines_and_keeps_inner_breaks() {
 }
 
 #[test]
+fn preserves_blank_lines_inside_fenced_code_blocks() {
+    let src = "Intro\n\n```rust\nfn a() {}\n\nfn b() {}\n```\n\n~~~\nline 1\n\n```not-closing\nline 2\n~~~\n\nOutro";
+    let blocks = split_paragraphs(src);
+    assert_eq!(blocks.len(), 4);
+    assert_eq!(blocks[0].text, "Intro");
+    assert!(blocks[0].translatable);
+    assert_eq!(blocks[1].text, "```rust\nfn a() {}\n\nfn b() {}\n```");
+    assert!(!blocks[1].translatable);
+    assert_eq!(blocks[2].text, "~~~\nline 1\n\n```not-closing\nline 2\n~~~");
+    assert!(!blocks[2].translatable);
+    assert_eq!(blocks[3].text, "Outro");
+    assert!(blocks[3].translatable);
+
+    let mixed = "说明\n```rust\nfn a() {}\n\nfn b() {}\n```";
+    let mixed_blocks = split_paragraphs(mixed);
+    assert_eq!(mixed_blocks.len(), 1);
+    assert!(mixed_blocks[0].translatable);
+    let masked = mask(&mixed_blocks[0].text);
+    assert_eq!(masked.values.len(), 1);
+    assert!(masked.text.starts_with("说明\n⟦0⟧"));
+    assert_eq!(restore(&masked.text, &masked.values), mixed);
+}
+
+#[test]
+fn masks_edge_cases_without_colliding() {
+    let src = "Use `` `code` `` see [Wiki](https://en.wikipedia.org/wiki/Rust_(programming_language)) and https://example.com. Also https://en.wikipedia.org/wiki/Rust_(programming_language), <a title=\"a>b\">x</a> and literal ⟦0⟧!";
+    let masked = mask(src);
+    assert!(!masked.text.contains("`code`"));
+    assert!(!masked.text.contains("programming_language"));
+    assert!(!masked.text.contains("https://example.com"));
+    assert!(!masked.text.contains("a>b"));
+    assert!(masked.text.contains("https://") == false);
+    assert!(placeholders_intact(&masked.text, &masked.text));
+    assert_eq!(restore(&masked.text, &masked.values), src);
+}
+
+#[test]
 fn target_english_skips_non_cjk_text() {
     assert!(needs_translation("你好", "English"));
+    assert!(needs_translation("こんにちは", "English"));
+    assert!(needs_translation("안녕하세요", "English"));
     assert!(!needs_translation("hello", "English"));
     assert!(needs_translation("hello", "日本語"));
 }

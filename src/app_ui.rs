@@ -45,30 +45,70 @@ fn find_matches(text: &str, query: &str) -> Vec<(usize, usize)> {
     if query.is_empty() {
         return Vec::new();
     }
-    let qchars: Vec<String> = query.chars().map(|c| c.to_lowercase().collect()).collect();
-    let boundaries: Vec<(usize, char)> = text.char_indices().collect();
-    let mut matches = Vec::new();
-    let mut i = 0usize;
-    while i + qchars.len() <= boundaries.len() {
-        let mut ok = true;
-        for (j, q) in qchars.iter().enumerate() {
-            let ch = boundaries[i + j].1;
-            if !ch.to_lowercase().eq(q.chars()) {
-                ok = false;
-                break;
+    if query.is_ascii() {
+        let tb = text.as_bytes();
+        let qb = query.as_bytes();
+        let mut matches = Vec::new();
+        let mut i = 0usize;
+        while i + qb.len() <= tb.len() {
+            if tb[i..i + qb.len()].eq_ignore_ascii_case(qb) {
+                matches.push((i, i + qb.len()));
+                i += qb.len();
+            } else {
+                i += 1;
             }
         }
-        if ok {
-            let start = boundaries[i].0;
-            let last = boundaries[i + qchars.len() - 1];
-            let end = last.0 + last.1.len_utf8();
-            matches.push((start, end));
-            i += qchars.len();
-        } else {
-            i += 1;
+        return matches;
+    }
+    let qlower: Vec<char> = query.chars().flat_map(|c| c.to_lowercase()).collect();
+    if qlower.is_empty() {
+        return Vec::new();
+    }
+    let mut window: std::collections::VecDeque<(char, usize, usize)> =
+        std::collections::VecDeque::with_capacity(qlower.len());
+    let mut matches = Vec::new();
+    for (byte, ch) in text.char_indices() {
+        let end = byte + ch.len_utf8();
+        for lc in ch.to_lowercase() {
+            window.push_back((lc, byte, end));
+            if window.len() > qlower.len() {
+                window.pop_front();
+            }
+            if window.len() == qlower.len()
+                && window.iter().zip(qlower.iter()).all(|((wc, _, _), qc)| wc == qc)
+            {
+                let start = window.front().unwrap().1;
+                let match_end = window.back().unwrap().2;
+                matches.push((start, match_end));
+                window.clear();
+            }
         }
     }
     matches
+}
+
+fn refresh_find_cache(
+    tab_id: u64,
+    tab_rev: u64,
+    content: &str,
+    query: &str,
+    cache_tab: &mut u64,
+    cache_rev: &mut u64,
+    cache_query: &mut String,
+    cache_matches: &mut Vec<(usize, usize)>,
+) {
+    if query.is_empty() {
+        cache_matches.clear();
+        *cache_tab = tab_id;
+        *cache_rev = tab_rev;
+        cache_query.clear();
+    } else if *cache_tab != tab_id || *cache_rev != tab_rev || cache_query.as_str() != query {
+        *cache_matches = find_matches(content, query);
+        *cache_tab = tab_id;
+        *cache_rev = tab_rev;
+        cache_query.clear();
+        cache_query.push_str(query);
+    }
 }
 
 fn char_index_at_byte(text: &str, byte: usize) -> usize {
@@ -613,6 +653,7 @@ impl App {
         if let Some(tab) = self.tabs.get_mut(self.active) {
             if tab.content != new_text {
                 tab.content = new_text;
+                tab.rev = tab.rev.wrapping_add(1);
                 tab.dirty = true;
                 if self.panel_visible && !self.find_open {
                     self.retranslate_at = Some(Instant::now() + Duration::from_millis(1200));
@@ -657,6 +698,7 @@ impl App {
             state.set_undoer(undoer);
             if let Some(tab) = self.tabs.get_mut(self.active) {
                 tab.content.replace_range(start_b..end_b, "");
+                tab.rev = tab.rev.wrapping_add(1);
                 tab.dirty = true;
                 if self.panel_visible && !self.find_open {
                     self.retranslate_at = Some(Instant::now() + Duration::from_millis(1200));
@@ -918,6 +960,10 @@ impl App {
         self.find_focus = false;
         let mut find_jump = self.find_jump.take();
         let mut find_current = self.find_current;
+        let mut find_cache_tab = self.find_cache_tab;
+        let mut find_cache_rev = self.find_cache_rev;
+        let mut find_cache_query = std::mem::take(&mut self.find_cache_query);
+        let mut find_cache_matches = std::mem::take(&mut self.find_cache_matches);
         let mut pending_jump_line = self.pending_jump_line.take();
         let mut pending_focus_editor = self.pending_focus_editor;
         self.pending_focus_editor = false;
@@ -948,7 +994,17 @@ impl App {
                     // CodeMirror-style search panel inside the editor pane.
                     if find_open {
                         let mut query_changed = false;
-                        let matches_now = find_matches(&tab.content, &find_query);
+                        refresh_find_cache(
+                            tab.id,
+                            tab.rev,
+                            &tab.content,
+                            &find_query,
+                            &mut find_cache_tab,
+                            &mut find_cache_rev,
+                            &mut find_cache_query,
+                            &mut find_cache_matches,
+                        );
+                        let match_count = find_cache_matches.len();
                         egui::TopBottomPanel::top("editor_find_bar")
                             .exact_height(38.0)
                             .frame(
@@ -1001,10 +1057,10 @@ impl App {
                                     }
                                     let count_text = if find_query.is_empty() {
                                         String::new()
-                                    } else if matches_now.is_empty() {
+                                    } else if match_count == 0 {
                                         if zh { "无结果".into() } else { "No results".into() }
                                     } else {
-                                        format!("{}/{}", find_current.min(matches_now.len().saturating_sub(1)) + 1, matches_now.len())
+                                        format!("{}/{}", find_current.min(match_count.saturating_sub(1)) + 1, match_count)
                                     };
                                     if !count_text.is_empty() {
                                         ui.label(RichText::new(count_text).size(11.5).color(p.muted));
@@ -1047,11 +1103,24 @@ impl App {
                         if query_changed {
                             find_current = usize::MAX;
                             find_jump = Some(1);
+                            refresh_find_cache(
+                                tab.id,
+                                tab.rev,
+                                &tab.content,
+                                &find_query,
+                                &mut find_cache_tab,
+                                &mut find_cache_rev,
+                                &mut find_cache_query,
+                                &mut find_cache_matches,
+                            );
                         }
                     }
 
-                    let query = if find_open { find_query.as_str() } else { "" };
-                    let matches = find_matches(&tab.content, query);
+                    let matches: &[(usize, usize)] = if find_open && !find_query.is_empty() {
+                        &find_cache_matches
+                    } else {
+                        &[]
+                    };
                     let editor_state = egui::TextEdit::load_state(ui.ctx(), editor_id);
                     let mut scroll_request: Option<f32> = pending_editor;
                     let mut apply_selection: Option<(usize, usize, bool)> = None;
@@ -1119,7 +1188,7 @@ impl App {
                             })
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width().max(120.0));
-                                let highlight_ranges: &[(usize, usize)] = if matches.is_empty() { &[] } else { &matches };
+                                let highlight_ranges: &[(usize, usize)] = matches;
                                 let mut layouter =
                                     |ui: &Ui, text: &str, wrap_width: f32| -> std::sync::Arc<egui::Galley> {
                                         if highlight_ranges.is_empty() {
@@ -1311,10 +1380,14 @@ impl App {
             tab.scroll_offset = editor_offset;
             tab.cursor = cursor_index;
             if edit_changed {
+                tab.rev = tab.rev.wrapping_add(1);
                 tab.dirty = true;
                 let panel_visible = self.panel_visible;
                 if panel_visible && !find_open {
                     self.retranslate_at = Some(Instant::now() + Duration::from_millis(1200));
+                }
+                if find_open {
+                    ctx.request_repaint();
                 }
                 self.mark_session_changed();
             }
@@ -1323,6 +1396,10 @@ impl App {
         self.find_open = find_open;
         self.find_query = find_query;
         self.find_current = find_current;
+        self.find_cache_tab = find_cache_tab;
+        self.find_cache_rev = find_cache_rev;
+        self.find_cache_query = find_cache_query;
+        self.find_cache_matches = find_cache_matches;
         self.frame_editor_offset = editor_offset;
         self.editor_max = editor_max;
         self.cursor_index = cursor_index;
@@ -1339,7 +1416,6 @@ impl App {
                 )
             })
             .collect();
-        ctx.request_repaint_after(Duration::from_millis(250));
     }
 
     pub fn status_bar(&mut self, ctx: &egui::Context) {
