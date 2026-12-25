@@ -190,6 +190,9 @@ impl App {
     }
 
     pub fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.settings_open || self.audit_open || self.confirm.is_some() {
+            return;
+        }
         let events = ctx.input(|i| i.events.clone());
         // CodeMirror's search keymap uses F3 / Shift+F3 for next/previous.
         for event in &events {
@@ -238,7 +241,7 @@ impl App {
                 }
                 (egui::Key::A, true) => self.open_audit(),
                 (egui::Key::Comma, _) => self.open_settings(),
-                (egui::Key::Equals | egui::Key::Plus, false) => self.zoom(1.0),
+                (egui::Key::Equals | egui::Key::Plus, _) => self.zoom(1.0),
                 (egui::Key::Minus, false) => self.zoom(-1.0),
                 (egui::Key::Num0, false) => self.zoom_reset(),
                 _ => {}
@@ -272,6 +275,7 @@ impl App {
         let base = match err.as_str() {
             "TOO_LARGE" => self.t("文件超过 5 MB，暂不支持打开", "Files larger than 5 MB are not supported yet").to_string(),
             "BINARY" => self.t("这看起来不是文本文件", "This does not look like a text file").to_string(),
+            "ENCODING" => self.t("不是有效的 UTF-8 文本文件，暂不支持打开", "This file is not valid UTF-8 text").to_string(),
             _ => self.t("无法打开这个文件", "Could not open this file").to_string(),
         };
         let name = path
@@ -292,8 +296,16 @@ impl App {
         let mut menu_rect = Rect::NOTHING;
         let active = self.active;
 
-        let new_tooltip = self.t("新建 (Ctrl+N)", "New (Ctrl+N)");
-        let translate_tooltip = self.t("翻译 (Ctrl+Shift+T)", "Translate (Ctrl+Shift+T)");
+        let new_tooltip = if cfg!(target_os = "macos") {
+            self.t("新建 (⌘N)", "New (⌘N)")
+        } else {
+            self.t("新建 (Ctrl+N)", "New (Ctrl+N)")
+        };
+        let translate_tooltip = if cfg!(target_os = "macos") {
+            self.t("翻译 (⇧⌘T)", "Translate (⇧⌘T)")
+        } else {
+            self.t("翻译 (Ctrl+Shift+T)", "Translate (Ctrl+Shift+T)")
+        };
         let menu_tooltip = self.t("菜单", "Menu");
 
         egui::TopBottomPanel::top("topbar")
@@ -522,11 +534,12 @@ impl App {
         if self.menu_open {
             let menu_w = 244.0;
             let screen = ctx.screen_rect();
+            let menu_max_h = 620.0f32.min((screen.height() - 60.0).max(160.0));
             let mut pos = egui::pos2(menu_rect.right() - menu_w, menu_rect.bottom() + 4.0);
             pos.x = pos
                 .x
                 .clamp(screen.left() + 6.0, (screen.right() - menu_w - 6.0).max(screen.left() + 6.0));
-            pos.y = pos.y.min((screen.bottom() - 560.0).max(screen.top() + 6.0));
+            pos.y = pos.y.min((screen.bottom() - menu_max_h - 6.0).max(screen.top() + 6.0));
             let item_w = menu_w - 12.0;
             let mut close_menu = false;
             let clicked_item = |ui: &mut Ui, id: &'static str, label: &str, shortcut: &str, action: &'static str, close: &mut bool, chosen: &mut Option<&'static str>| {
@@ -538,7 +551,7 @@ impl App {
             let area = egui::Area::new(egui::Id::new("app_menu"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(pos)
-                .default_size(egui::vec2(menu_w, 620.0f32.min((screen.height() - 60.0).max(160.0))))
+                .default_size(egui::vec2(menu_w, menu_max_h))
                 .show(ctx, |ui| {
                     egui::Frame::new()
                         .fill(p.bg)
@@ -567,29 +580,28 @@ impl App {
                                 ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, p.border));
                                 ui.add_space(4.0);
                             };
-                            let redo_shortcut = if cfg!(target_os = "macos") { "⇧⌘Z" } else { "Ctrl+Y" };
-                            clicked_item(ui, "menu_new", if zh { "新建" } else { "New" }, "Ctrl+N", "new", &mut close_menu, &mut menu_action);
-                            clicked_item(ui, "menu_open", if zh { "打开…" } else { "Open…" }, "Ctrl+O", "open", &mut close_menu, &mut menu_action);
-                            clicked_item(ui, "menu_save", if zh { "保存" } else { "Save" }, "Ctrl+S", "save", &mut close_menu, &mut menu_action);
-                            clicked_item(ui, "menu_save_as", if zh { "另存为…" } else { "Save As…" }, "Ctrl+Shift+S", "save-as", &mut close_menu, &mut menu_action);
-                            clicked_item(ui, "menu_close_tab", if zh { "关闭标签" } else { "Close Tab" }, "Ctrl+W", "close-tab", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_new", if zh { "新建" } else { "New" }, theme::shortcut_label("⌘N", "Ctrl+N"), "new", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_open", if zh { "打开…" } else { "Open…" }, theme::shortcut_label("⌘O", "Ctrl+O"), "open", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_save", if zh { "保存" } else { "Save" }, theme::shortcut_label("⌘S", "Ctrl+S"), "save", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_save_as", if zh { "另存为…" } else { "Save As…" }, theme::shortcut_label("⇧⌘S", "Ctrl+Shift+S"), "save-as", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_close_tab", if zh { "关闭标签" } else { "Close Tab" }, theme::shortcut_label("⌘W", "Ctrl+W"), "close-tab", &mut close_menu, &mut menu_action);
                             sep(ui);
-                            clicked_item(ui, "menu_undo", if zh { "撤销" } else { "Undo" }, "Ctrl+Z", "undo", &mut close_menu, &mut menu_action);
-                            clicked_item(ui, "menu_redo", if zh { "重做" } else { "Redo" }, redo_shortcut, "redo", &mut close_menu, &mut menu_action);
-                            clicked_item(ui, "menu_cut", if zh { "剪切" } else { "Cut" }, "Ctrl+X", "cut", &mut close_menu, &mut menu_action);
-                            clicked_item(ui, "menu_copy", if zh { "复制" } else { "Copy" }, "Ctrl+C", "copy", &mut close_menu, &mut menu_action);
-                            clicked_item(ui, "menu_paste", if zh { "粘贴" } else { "Paste" }, "Ctrl+V", "paste", &mut close_menu, &mut menu_action);
-                            clicked_item(ui, "menu_select_all", if zh { "全选" } else { "Select All" }, "Ctrl+A", "select-all", &mut close_menu, &mut menu_action);
-                            clicked_item(ui, "menu_find", if zh { "查找" } else { "Find" }, "Ctrl+F", "find", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_undo", if zh { "撤销" } else { "Undo" }, theme::shortcut_label("⌘Z", "Ctrl+Z"), "undo", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_redo", if zh { "重做" } else { "Redo" }, theme::shortcut_label("⇧⌘Z", "Ctrl+Y"), "redo", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_cut", if zh { "剪切" } else { "Cut" }, theme::shortcut_label("⌘X", "Ctrl+X"), "cut", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_copy", if zh { "复制" } else { "Copy" }, theme::shortcut_label("⌘C", "Ctrl+C"), "copy", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_paste", if zh { "粘贴" } else { "Paste" }, theme::shortcut_label("⌘V", "Ctrl+V"), "paste", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_select_all", if zh { "全选" } else { "Select All" }, theme::shortcut_label("⌘A", "Ctrl+A"), "select-all", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_find", if zh { "查找" } else { "Find" }, theme::shortcut_label("⌘F", "Ctrl+F"), "find", &mut close_menu, &mut menu_action);
                             sep(ui);
-                            clicked_item(ui, "menu_zoom_in", if zh { "放大字号" } else { "Zoom In" }, "Ctrl+=", "zoom-in", &mut close_menu, &mut menu_action);
-                            clicked_item(ui, "menu_zoom_out", if zh { "缩小字号" } else { "Zoom Out" }, "Ctrl+-", "zoom-out", &mut close_menu, &mut menu_action);
-                            clicked_item(ui, "menu_zoom_reset", if zh { "重置字号" } else { "Reset Zoom" }, "Ctrl+0", "zoom-reset", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_zoom_in", if zh { "放大字号" } else { "Zoom In" }, theme::shortcut_label("⌘=", "Ctrl+="), "zoom-in", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_zoom_out", if zh { "缩小字号" } else { "Zoom Out" }, theme::shortcut_label("⌘-", "Ctrl+-"), "zoom-out", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_zoom_reset", if zh { "重置字号" } else { "Reset Zoom" }, theme::shortcut_label("⌘0", "Ctrl+0"), "zoom-reset", &mut close_menu, &mut menu_action);
                             sep(ui);
-                            clicked_item(ui, "menu_translate", if zh { "翻译" } else { "Translate" }, "Ctrl+Shift+T", "translate", &mut close_menu, &mut menu_action);
-                            clicked_item(ui, "menu_retranslate", if zh { "重新翻译" } else { "Translate Again" }, "Ctrl+Shift+R", "retranslate", &mut close_menu, &mut menu_action);
-                            clicked_item(ui, "menu_audit", if zh { "AI 审计" } else { "AI Audit" }, "Ctrl+Shift+A", "audit", &mut close_menu, &mut menu_action);
-                            clicked_item(ui, "menu_settings", if zh { "设置" } else { "Settings" }, "Ctrl+,", "settings", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_translate", if zh { "翻译" } else { "Translate" }, theme::shortcut_label("⇧⌘T", "Ctrl+Shift+T"), "translate", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_retranslate", if zh { "重新翻译" } else { "Translate Again" }, theme::shortcut_label("⇧⌘R", "Ctrl+Shift+R"), "retranslate", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_audit", if zh { "AI 审计" } else { "AI Audit" }, theme::shortcut_label("⇧⌘A", "Ctrl+Shift+A"), "audit", &mut close_menu, &mut menu_action);
+                            clicked_item(ui, "menu_settings", if zh { "设置" } else { "Settings" }, theme::shortcut_label("⌘,", "Ctrl+,"), "settings", &mut close_menu, &mut menu_action);
                             sep(ui);
                             clicked_item(ui, "menu_quit", if zh { "退出" } else { "Quit" }, "", "quit", &mut close_menu, &mut menu_action);
                             sep(ui);
@@ -1404,10 +1416,8 @@ impl App {
         self.editor_max = editor_max;
         self.cursor_index = cursor_index;
         self.caret_activity = caret_activity;
-        self.editor_blocks_screen = raw_screen;
         self.editor_inner_top = inner_top;
-        self.sync.editor_blocks = self
-            .editor_blocks_screen
+        self.sync.editor_blocks = raw_screen
             .iter()
             .map(|(top, bottom)| {
                 (

@@ -1,7 +1,9 @@
-use crate::storage::{AuditEntry, AuditLog, BlockCache, Config, GlossaryEntry, now_ms};
+use crate::storage::{
+    AuditEntry, AuditLog, BlockCache, Config, GlossaryEntry, estimate_text_tokens, now_ms,
+};
 use sha2::{Digest, Sha256};
 use std::collections::{HashSet, VecDeque};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc::{self, Receiver, Sender}};
 use std::thread;
@@ -767,26 +769,6 @@ fn extract_usage(parsed: &serde_json::Value) -> Option<TokenUsage> {
     })
 }
 
-fn is_cjk_char(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x3400..=0x9fff | 0xf900..=0xfaff | 0x3040..=0x30ff | 0xac00..=0xd7af
-    )
-}
-
-fn estimate_text_tokens(text: &str) -> u64 {
-    let mut cjk = 0u64;
-    let mut other = 0u64;
-    for ch in text.chars() {
-        if is_cjk_char(ch) {
-            cjk += 1;
-        } else {
-            other += 1;
-        }
-    }
-    cjk + other.div_ceil(4)
-}
-
 fn estimate_usage(system: &str, user: &str, response: &str) -> TokenUsage {
     let prompt = estimate_text_tokens(system) + estimate_text_tokens(user);
     let completion = estimate_text_tokens(response);
@@ -900,9 +882,15 @@ fn stream_once(
         })?;
     let status = response.status();
     if !status.is_success() {
-        let text = response.text().unwrap_or_default();
+        let mut buf = Vec::new();
+        let _ = response.take(2048).read_to_end(&mut buf);
+        let text = String::from_utf8_lossy(&buf);
         return Err(StreamFailure {
-            message: format!("HTTP {}: {}", status.as_u16(), text.chars().take(300).collect::<String>()),
+            message: format!(
+                "HTTP {}: {}",
+                status.as_u16(),
+                text.chars().take(300).collect::<String>()
+            ),
             raw: String::new(),
             status: Some(status.as_u16()),
             network: false,

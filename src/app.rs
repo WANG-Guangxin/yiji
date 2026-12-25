@@ -91,8 +91,6 @@ pub struct SyncState {
     pub pending_editor: Option<f32>,
     pub pending_panel: Option<f32>,
     pub need_align_panel: bool,
-    pub editor_max: f32,
-    pub panel_max: f32,
     pub editor_blocks: Vec<(f32, f32)>,
     pub panel_blocks: Vec<(f32, f32)>,
 }
@@ -146,7 +144,6 @@ pub struct App {
     pub panel_blocks: Vec<PanelBlock>,
     pub panel_message: String,
     pub translation: Option<ActiveTranslation>,
-    pub translation_errors: usize,
     pub retranslate_at: Option<Instant>,
     pub retranslate_force: bool,
     pub last_translated_content: String,
@@ -155,7 +152,6 @@ pub struct App {
     pub frame_panel_offset: f32,
     pub editor_max: f32,
     pub panel_max: f32,
-    pub editor_blocks_screen: Vec<(f32, f32)>,
     pub editor_inner_top: f32,
     pub cursor_index: usize,
     pub caret_activity: f64,
@@ -236,7 +232,6 @@ impl App {
             panel_blocks: Vec::new(),
             panel_message: String::new(),
             translation: None,
-            translation_errors: 0,
             retranslate_at: None,
             retranslate_force: false,
             last_translated_content: String::new(),
@@ -245,7 +240,6 @@ impl App {
             frame_panel_offset: 0.0,
             editor_max: 0.0,
             panel_max: 0.0,
-            editor_blocks_screen: Vec::new(),
             editor_inner_top: 0.0,
             cursor_index: 0,
             caret_activity: 0.0,
@@ -333,7 +327,20 @@ impl App {
         self.activate_index(self.tabs.len() - 1, false);
     }
 
-    pub fn activate_index(&mut self, index: usize, _retranslate: bool) {
+    pub fn clear_panel_state(&mut self) {
+        self.cancel_translation();
+        self.panel_blocks.clear();
+        self.panel_message.clear();
+        self.last_translated_content.clear();
+        self.retranslate_at = None;
+        self.retranslate_force = false;
+        self.sync.panel_blocks.clear();
+        self.sync.editor_blocks.clear();
+        self.sync.last_panel = None;
+        self.sync.pending_panel = None;
+    }
+
+    pub fn activate_index(&mut self, index: usize, retranslate: bool) {
         if index >= self.tabs.len() {
             return;
         }
@@ -343,9 +350,9 @@ impl App {
         }
         let changed = self.active != index;
         self.active = index;
-        let (target_scroll, target_cursor, tab_id) = {
+        let (target_scroll, target_cursor) = {
             let tab = &self.tabs[index];
-            (tab.scroll_offset, tab.cursor, tab.id)
+            (tab.scroll_offset, tab.cursor)
         };
         self.sync.pending_editor = Some(target_scroll);
         self.sync.last_editor = None;
@@ -353,11 +360,13 @@ impl App {
         self.sync.need_align_panel = true;
         self.cursor_index = target_cursor;
         self.pending_focus_editor = true;
-        let _ = tab_id;
         self.mark_session_changed();
-        if self.panel_visible && (changed || _retranslate) {
-            self.retranslate_force = true;
-            self.retranslate_at = Some(Instant::now() + Duration::from_millis(60));
+        if changed || retranslate {
+            self.clear_panel_state();
+            if self.panel_visible {
+                self.retranslate_force = true;
+                self.retranslate_at = Some(Instant::now() + Duration::from_millis(60));
+            }
         }
     }
 
@@ -497,8 +506,8 @@ impl App {
                 self.mark_session_changed();
                 true
             }
-            Err(_) => {
-                self.show_toast(self.t("保存失败", "Could not save").to_string());
+            Err(err) => {
+                self.show_toast(format!("{}: {err}", self.t("保存失败", "Could not save")));
                 false
             }
         }
@@ -526,6 +535,7 @@ impl App {
         let was_active = self.tabs[index].id == self.tabs.get(self.active).map(|t| t.id).unwrap_or(0);
         self.tabs.remove(index);
         if self.tabs.is_empty() {
+            self.clear_panel_state();
             self.new_tab();
             return;
         }
@@ -533,6 +543,7 @@ impl App {
             let next = index.min(self.tabs.len() - 1);
             self.activate_index(next, true);
             if self.panel_visible {
+                self.retranslate_force = true;
                 self.retranslate_at = Some(Instant::now());
             }
         } else if index < self.active {
@@ -540,10 +551,6 @@ impl App {
             self.mark_session_changed();
         } else {
             self.mark_session_changed();
-        }
-        if self.panel_visible && was_active {
-            self.retranslate_force = true;
-            self.retranslate_at = Some(Instant::now());
         }
     }
 
@@ -601,7 +608,6 @@ impl App {
         self.last_translated_content = text.clone();
         self.retranslate_at = None;
         self.retranslate_force = false;
-        self.translation_errors = 0;
 
         if text.trim().is_empty() {
             self.panel_blocks.clear();
@@ -818,13 +824,14 @@ impl App {
     }
 
     pub fn process_translation_events(&mut self, ctx: &egui::Context) {
+        let active_doc_id = self.translation.as_ref().map(|t| t.doc_id);
         let mut events: Vec<TranslateEvent> = Vec::new();
         let mut finished = false;
         if let Some(active) = &self.translation {
             loop {
                 match active.rx.try_recv() {
                     Ok(event) => {
-                        if matches!(event, TranslateEvent::Complete { .. }) {
+                        if matches!(event, TranslateEvent::Complete { doc_id, .. } if Some(doc_id) == active_doc_id) {
                             finished = true;
                         }
                         events.push(event);
@@ -839,11 +846,17 @@ impl App {
         }
         for event in events {
             match event {
-                TranslateEvent::Plan { doc_id: _, blocks, total: _ } => {
+                TranslateEvent::Plan { doc_id, blocks, total: _ } => {
+                    if Some(doc_id) != active_doc_id {
+                        continue;
+                    }
                     self.apply_plan(blocks);
                     self.sync.need_align_panel = true;
                 }
-                TranslateEvent::Block { doc_id: _, id, phase, text, code: _ } => {
+                TranslateEvent::Block { doc_id, id, phase, text, code: _ } => {
+                    if Some(doc_id) != active_doc_id {
+                        continue;
+                    }
                     let Some(block) = self.panel_blocks.iter_mut().find(|b| b.id == id) else { continue };
                     match phase {
                         BlockPhase::Start => {
@@ -862,16 +875,21 @@ impl App {
                         }
                     }
                 }
-                TranslateEvent::Delta { doc_id: _, id, text } => {
+                TranslateEvent::Delta { doc_id, id, text } => {
+                    if Some(doc_id) != active_doc_id {
+                        continue;
+                    }
                     if let Some(block) = self.panel_blocks.iter_mut().find(|b| b.id == id) {
                         block.translated.push_str(&text);
                         block.state = BlockUiState::Streaming;
                         self.sync.need_align_panel = true;
                     }
                 }
-                TranslateEvent::Complete { doc_id: _, cancelled: _, errors } => {
+                TranslateEvent::Complete { doc_id, cancelled: _, errors } => {
+                    if Some(doc_id) != active_doc_id {
+                        continue;
+                    }
                     if errors > 0 {
-                        self.translation_errors = errors;
                         let msg = format!(
                             "{} {}",
                             errors,
@@ -1001,7 +1019,7 @@ fn read_text_file(path: &Path) -> Result<FilePayload, String> {
     if bytes.contains(&0) {
         return Err("BINARY".into());
     }
-    let mut content = String::from_utf8_lossy(&bytes).to_string();
+    let mut content = String::from_utf8(bytes).map_err(|_| "ENCODING".to_string())?;
     if content.starts_with('\u{feff}') {
         content.remove(0);
     }
@@ -1016,7 +1034,7 @@ fn read_text_file(path: &Path) -> Result<FilePayload, String> {
 
 fn write_text_file(path: &Path, content: &str, crlf: bool) -> std::io::Result<()> {
     let output = if crlf { content.replace('\n', "\r\n") } else { content.to_string() };
-    fs::write(path, output)
+    storage::write_file_atomic(path, output.as_bytes(), false)
 }
 
 pub fn setup_fonts(ctx: &egui::Context) {
@@ -1136,7 +1154,11 @@ fn viewport_window_state(ctx: &egui::Context, prev: &WindowState) -> WindowState
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let prev_window = self.window_state.clone();
         self.window_state = viewport_window_state(ctx, &self.window_state);
+        if self.window_state != prev_window {
+            self.mark_session_changed();
+        }
         self.process_translation_events(ctx);
         self.poll_native_dialog(ctx);
         self.flush_debounced_actions(ctx);
@@ -1217,6 +1239,17 @@ mod parity_tests {
         let file = read_text_file(&plain).unwrap();
         assert!(!file.crlf);
         assert_eq!(file.content, "line1\nline2");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_text_file_rejects_invalid_utf8() {
+        let dir = std::env::temp_dir().join(format!("yiji-utf8-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let invalid = dir.join("gbk.txt");
+        fs::write(&invalid, &[0xc4, 0xe3, 0xba, 0xc3]).unwrap();
+        let err = read_text_file(&invalid).err();
+        assert_eq!(err.as_deref(), Some("ENCODING"));
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -451,6 +451,14 @@ pub(crate) fn byte_index_at_char(text: &str, char_idx: usize) -> usize {
         .unwrap_or(text.len())
 }
 
+pub(crate) fn shortcut_label(mac: &'static str, other: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") {
+        mac
+    } else {
+        other
+    }
+}
+
 pub fn text_edit_context_menu(
     output: &egui::widgets::text_edit::TextEditOutput,
     text: &mut String,
@@ -459,11 +467,6 @@ pub fn text_edit_context_menu(
 ) -> TextEditContextOutcome {
     let mut outcome = TextEditContextOutcome::default();
     let widget_id = output.response.id;
-    let redo_shortcut = if cfg!(target_os = "macos") {
-        "⇧⌘Z"
-    } else {
-        "Ctrl+Y"
-    };
     let menu_w = 184.0;
     output.response.context_menu(|ui| {
         ui.set_width(menu_w);
@@ -488,7 +491,7 @@ pub fn text_edit_context_menu(
             ui,
             "ctx_undo",
             if zh { "撤销" } else { "Undo" },
-            "Ctrl+Z",
+            shortcut_label("⌘Z", "Ctrl+Z"),
             menu_w,
             can_undo,
         );
@@ -496,7 +499,7 @@ pub fn text_edit_context_menu(
             ui,
             "ctx_redo",
             if zh { "重做" } else { "Redo" },
-            redo_shortcut,
+            shortcut_label("⇧⌘Z", "Ctrl+Y"),
             menu_w,
             can_redo,
         );
@@ -505,7 +508,7 @@ pub fn text_edit_context_menu(
             ui,
             "ctx_cut",
             if zh { "剪切" } else { "Cut" },
-            "Ctrl+X",
+            shortcut_label("⌘X", "Ctrl+X"),
             menu_w,
             !password && has_selection,
         );
@@ -513,7 +516,7 @@ pub fn text_edit_context_menu(
             ui,
             "ctx_copy",
             if zh { "复制" } else { "Copy" },
-            "Ctrl+C",
+            shortcut_label("⌘C", "Ctrl+C"),
             menu_w,
             !password && has_selection,
         );
@@ -521,7 +524,7 @@ pub fn text_edit_context_menu(
             ui,
             "ctx_paste",
             if zh { "粘贴" } else { "Paste" },
-            "Ctrl+V",
+            shortcut_label("⌘V", "Ctrl+V"),
             menu_w,
             true,
         );
@@ -530,7 +533,7 @@ pub fn text_edit_context_menu(
             ui,
             "ctx_select_all",
             if zh { "全选" } else { "Select All" },
-            "Ctrl+A",
+            shortcut_label("⌘A", "Ctrl+A"),
             menu_w,
             has_text,
         );

@@ -4,12 +4,105 @@ use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const APP_DIR_NAME: &str = "org.wgxls.yiji";
 const MAX_AUDIT_ENTRIES: usize = 500;
 const MAX_AUDIT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 20_000;
+const MAX_CACHE_STALE_LINES: usize = 256;
+
+fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn open_private_append(path: &Path) -> std::io::Result<fs::File> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_private_dir(parent)?;
+    }
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(file)
+}
+
+pub fn write_file_atomic(path: &Path, content: &[u8], private: bool) -> std::io::Result<()> {
+    static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if private {
+        ensure_private_dir(parent)?;
+    } else {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    let tmp = parent.join(format!(
+        ".{file_name}.{}-{}.tmp",
+        std::process::id(),
+        NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    #[cfg(unix)]
+    let existing_mode = if private {
+        None
+    } else {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).ok().map(|m| m.permissions().mode())
+    };
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if private {
+            options.mode(0o600);
+        } else if let Some(mode) = existing_mode {
+            options.mode(mode);
+        }
+    }
+    let result = (|| -> std::io::Result<()> {
+        let mut file = options.open(&tmp)?;
+        file.write_all(content)?;
+        let _ = file.sync_all();
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if private {
+                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            } else if let Some(mode) = existing_mode {
+                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
+            }
+        }
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -242,14 +335,10 @@ pub fn load_config() -> Config {
 }
 
 pub fn save_config(cfg: &Config) -> std::io::Result<()> {
-    let dir = data_dir();
-    fs::create_dir_all(&dir)?;
     let mut normalized = cfg.clone();
     normalized.normalize();
-    fs::write(
-        config_path(),
-        serde_json::to_string_pretty(&normalized).unwrap_or_default(),
-    )
+    let json = serde_json::to_string_pretty(&normalized).unwrap_or_default();
+    write_file_atomic(&config_path(), json.as_bytes(), true)
 }
 
 /// Legacy path used by earlier Rust builds.
@@ -273,24 +362,7 @@ pub fn load_key() -> String {
 }
 
 pub fn save_key(key: &str) -> std::io::Result<()> {
-    let dir = data_dir();
-    fs::create_dir_all(&dir)?;
-    let path = key_path();
-    let mut options = OpenOptions::new();
-    options.create(true).write(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&path)?;
-    file.write_all(key.trim().as_bytes())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    write_file_atomic(&key_path(), key.trim().as_bytes(), true)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -309,7 +381,7 @@ impl Default for SessionData {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WindowState {
     pub width: f32,
@@ -408,13 +480,8 @@ pub fn load_session() -> SessionState {
 }
 
 pub fn save_session(state: &SessionState) {
-    let dir = data_dir();
-    if fs::create_dir_all(&dir).is_ok() {
-        let _ = fs::write(
-            session_path(),
-            serde_json::to_string_pretty(state).unwrap_or_default(),
-        );
-    }
+    let json = serde_json::to_string_pretty(state).unwrap_or_default();
+    let _ = write_file_atomic(&session_path(), json.as_bytes(), true);
 }
 
 #[derive(Serialize, Deserialize)]
@@ -427,6 +494,7 @@ pub struct BlockCache {
     map: HashMap<String, String>,
     order: VecDeque<String>,
     path: PathBuf,
+    stale_lines: usize,
 }
 
 impl BlockCache {
@@ -443,7 +511,9 @@ impl BlockCache {
                 }
                 match serde_json::from_str::<CacheEntry>(line) {
                     Ok(entry) if !entry.k.is_empty() => {
-                        if !map.contains_key(&entry.k) {
+                        if map.contains_key(&entry.k) {
+                            dirty = true;
+                        } else {
                             order.push_back(entry.k.clone());
                         }
                         map.insert(entry.k, entry.v);
@@ -452,7 +522,12 @@ impl BlockCache {
                 }
             }
         }
-        let mut cache = Self { map, order, path };
+        let mut cache = Self {
+            map,
+            order,
+            path,
+            stale_lines: 0,
+        };
         while cache.map.len() > MAX_CACHE_ENTRIES {
             cache.evict_oldest();
             dirty = true;
@@ -469,10 +544,7 @@ impl BlockCache {
         }
     }
 
-    fn rewrite(&self) {
-        if let Some(parent) = self.path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
+    fn rewrite(&mut self) {
         let mut content = String::new();
         for key in &self.order {
             if let Some(value) = self.map.get(key) {
@@ -486,34 +558,44 @@ impl BlockCache {
                 }
             }
         }
-        let _ = fs::write(&self.path, content);
+        if write_file_atomic(&self.path, content.as_bytes(), true).is_ok() {
+            self.stale_lines = 0;
+        }
     }
 
     pub fn get(&self, key: &str) -> Option<String> {
         self.map.get(key).cloned()
     }
 
-    pub fn set(&mut self, key: String, value: String) {
+    fn set_with_limit(&mut self, key: String, value: String, max_entries: usize) {
         if self.map.get(&key) == Some(&value) {
             return;
         }
         let existed = self.map.contains_key(&key);
         self.map.insert(key.clone(), value.clone());
-        if !existed {
+        if existed {
+            self.stale_lines += 1;
+        } else {
             self.order.push_back(key.clone());
-            while self.map.len() > MAX_CACHE_ENTRIES {
+            while self.map.len() > max_entries {
                 self.evict_oldest();
+                self.stale_lines += 1;
             }
         }
-        if let Some(parent) = self.path.parent() {
-            let _ = fs::create_dir_all(parent);
+        if self.stale_lines >= MAX_CACHE_STALE_LINES {
+            self.rewrite();
+            return;
         }
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&self.path) {
+        if let Ok(mut file) = open_private_append(&self.path) {
             let entry = CacheEntry { k: key, v: value };
             if let Ok(line) = serde_json::to_string(&entry) {
                 let _ = writeln!(file, "{line}");
             }
         }
+    }
+
+    pub fn set(&mut self, key: String, value: String) {
+        self.set_with_limit(key, value, MAX_CACHE_ENTRIES);
     }
 }
 
@@ -599,6 +681,8 @@ impl AuditEntry {
 
 pub struct AuditLog {
     pub entries: Vec<AuditEntry>,
+    entry_sizes: Vec<usize>,
+    total_bytes: usize,
     path: PathBuf,
     loaded: bool,
 }
@@ -607,6 +691,8 @@ impl AuditLog {
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
+            entry_sizes: Vec::new(),
+            total_bytes: 0,
             path: data_dir().join("audit").join("requests.jsonl"),
             loaded: false,
         }
@@ -617,6 +703,9 @@ impl AuditLog {
             return;
         }
         self.loaded = true;
+        self.entries.clear();
+        self.entry_sizes.clear();
+        self.total_bytes = 0;
         let Ok(raw) = fs::read_to_string(&self.path) else {
             return;
         };
@@ -626,55 +715,64 @@ impl AuditLog {
         for line in lines.iter().skip(skip) {
             if let Ok(mut entry) = serde_json::from_str::<AuditEntry>(line) {
                 entry.ensure_token_estimate();
+                let size = serde_json::to_string(&entry)
+                    .map(|s| s.len() + 1)
+                    .unwrap_or(line.len() + 1);
                 self.entries.push(entry);
+                self.entry_sizes.push(size);
+                self.total_bytes += size;
                 parsed_count += 1;
             }
         }
-        if raw.len() > MAX_AUDIT_BYTES || parsed_count < lines.len() || lines.len() > MAX_AUDIT_ENTRIES {
+        if raw.len() > MAX_AUDIT_BYTES
+            || parsed_count < lines.len().saturating_sub(skip)
+            || lines.len() > MAX_AUDIT_ENTRIES
+        {
             self.trim_to_size();
             self.rewrite();
         }
     }
 
-    fn trim_to_size(&mut self) {
+    fn trim_to_size(&mut self) -> bool {
+        let mut dropped = false;
         if self.entries.len() > MAX_AUDIT_ENTRIES {
-            let drop = self.entries.len() - MAX_AUDIT_ENTRIES;
-            self.entries.drain(0..drop);
+            let drop_count = self.entries.len() - MAX_AUDIT_ENTRIES;
+            let dropped_bytes: usize = self.entry_sizes.drain(0..drop_count).sum();
+            self.total_bytes = self.total_bytes.saturating_sub(dropped_bytes);
+            self.entries.drain(0..drop_count);
+            dropped = true;
         }
-        while self.entries.len() > 1 {
-            let total: usize = self
-                .entries
-                .iter()
-                .map(|e| serde_json::to_string(e).map(|s| s.len() + 1).unwrap_or(0))
-                .sum();
-            if total <= MAX_AUDIT_BYTES {
-                break;
-            }
+        while self.entries.len() > 1 && self.total_bytes > MAX_AUDIT_BYTES {
+            let sz = self.entry_sizes.remove(0);
+            self.total_bytes = self.total_bytes.saturating_sub(sz);
             self.entries.remove(0);
+            dropped = true;
         }
+        dropped
     }
 
     pub fn record(&mut self, entry: AuditEntry) {
         self.load();
-        self.entries.push(entry.clone());
-        self.trim_to_size();
-        if let Some(parent) = self.path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&self.path) {
-            if let Ok(line) = serde_json::to_string(&entry) {
+        let line = serde_json::to_string(&entry).ok();
+        let size = line.as_ref().map(|s| s.len() + 1).unwrap_or(0);
+        self.entries.push(entry);
+        self.entry_sizes.push(size);
+        self.total_bytes += size;
+        let dropped = self.trim_to_size();
+        if dropped
+            || fs::metadata(&self.path)
+                .map(|m| m.len() as usize > MAX_AUDIT_BYTES)
+                .unwrap_or(false)
+        {
+            self.rewrite();
+        } else if let Some(line) = line {
+            if let Ok(mut file) = open_private_append(&self.path) {
                 let _ = writeln!(file, "{line}");
             }
-        }
-        if fs::metadata(&self.path).map(|m| m.len() as usize > MAX_AUDIT_BYTES).unwrap_or(false) {
-            self.rewrite();
         }
     }
 
     fn rewrite(&self) {
-        if let Some(parent) = self.path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         let mut content = self
             .entries
             .iter()
@@ -684,10 +782,7 @@ impl AuditLog {
         if !content.is_empty() {
             content.push('\n');
         }
-        let tmp = self.path.with_extension("jsonl.tmp");
-        if fs::write(&tmp, content).is_ok() {
-            let _ = fs::rename(&tmp, &self.path);
-        }
+        let _ = write_file_atomic(&self.path, content.as_bytes(), true);
     }
 
     pub fn delete(&mut self, id: &str) -> bool {
@@ -696,18 +791,24 @@ impl AuditLog {
             return false;
         };
         self.entries.remove(index);
+        let sz = self.entry_sizes.remove(index);
+        self.total_bytes = self.total_bytes.saturating_sub(sz);
         self.rewrite();
         true
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.entry_sizes.clear();
+        self.total_bytes = 0;
         self.loaded = true;
         let _ = fs::remove_file(&self.path);
     }
 
     pub fn reload(&mut self) {
         self.entries.clear();
+        self.entry_sizes.clear();
+        self.total_bytes = 0;
         self.loaded = false;
         self.load();
     }
@@ -838,21 +939,75 @@ mod tests {
     }
 
     #[test]
+    fn write_file_atomic_replaces_content_without_leftover_tmp() {
+        let dir = std::env::temp_dir().join(format!(
+            "yiji-atomic-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let path = dir.join("note.txt");
+        write_file_atomic(&path, b"first", false).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "first");
+        write_file_atomic(&path, b"second", false).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "second");
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn cache_evicts_oldest_inserted_key() {
-        let map = HashMap::from([
-            ("a".to_string(), "1".to_string()),
-            ("b".to_string(), "2".to_string()),
-        ]);
-        let order = VecDeque::from(["a".to_string(), "b".to_string()]);
+        let dir = std::env::temp_dir().join(format!(
+            "yiji-cache-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
         let mut cache = BlockCache {
-            map,
-            order,
-            path: std::env::temp_dir().join("yiji-nonexistent-cache.jsonl"),
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            path: dir.join("blocks.jsonl"),
+            stale_lines: 0,
         };
-        cache.map.insert("a".into(), "3".into());
+        cache.set_with_limit("a".into(), "1".into(), 2);
+        cache.set_with_limit("b".into(), "2".into(), 2);
+        cache.set_with_limit("a".into(), "3".into(), 2);
         assert_eq!(cache.get("a").as_deref(), Some("3"));
-        assert_eq!(cache.order.front().map(String::as_str), Some("a"));
+        assert_eq!(cache.stale_lines, 1);
         assert_eq!(cache.order.len(), 2);
+
+        cache.set_with_limit("c".into(), "4".into(), 2);
+        assert!(cache.get("a").is_none());
+        assert_eq!(cache.get("b").as_deref(), Some("2"));
+        assert_eq!(cache.get("c").as_deref(), Some("4"));
+        assert_eq!(cache.stale_lines, 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_record_compacts_disk_at_entry_cap() {
+        let path = temp_audit_path("cap");
+        let mut log = AuditLog {
+            entries: Vec::new(),
+            entry_sizes: Vec::new(),
+            total_bytes: 0,
+            path: path.clone(),
+            loaded: true,
+        };
+        for i in 0..(MAX_AUDIT_ENTRIES + 5) {
+            log.record(sample_entry(&format!("e-{i}"), 1));
+        }
+        assert_eq!(log.entries.len(), MAX_AUDIT_ENTRIES);
+        assert_eq!(log.entry_sizes.len(), MAX_AUDIT_ENTRIES);
+        let raw = fs::read_to_string(&path).unwrap();
+        assert_eq!(raw.lines().count(), MAX_AUDIT_ENTRIES);
+        assert_eq!(log.entries.first().unwrap().id, "e-5");
+        assert_eq!(log.total_bytes, log.entry_sizes.iter().sum::<usize>());
+        if let Some(dir) = path.parent() {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 
     #[test]
@@ -860,6 +1015,8 @@ mod tests {
         let path = temp_audit_path("delete");
         let mut log = AuditLog {
             entries: Vec::new(),
+            entry_sizes: Vec::new(),
+            total_bytes: 0,
             path: path.clone(),
             loaded: true,
         };
@@ -868,6 +1025,8 @@ mod tests {
         log.record(sample_entry("also-keep", 30));
         assert!(log.delete("remove"));
         assert!(!log.delete("missing"));
+        assert_eq!(log.entry_sizes.len(), 2);
+        assert_eq!(log.total_bytes, log.entry_sizes.iter().sum::<usize>());
         assert_eq!(
             log.entries
                 .iter()
@@ -878,6 +1037,8 @@ mod tests {
 
         let mut reloaded = AuditLog {
             entries: Vec::new(),
+            entry_sizes: Vec::new(),
+            total_bytes: 0,
             path,
             loaded: false,
         };
