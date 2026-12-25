@@ -31,6 +31,169 @@ fn paint_bar_button(
     response
 }
 
+#[derive(Clone, Copy)]
+enum WindowButtonKind {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+fn paint_window_button(
+    ui: &mut Ui,
+    rect: Rect,
+    id: egui::Id,
+    kind: WindowButtonKind,
+    p: theme::Palette,
+) -> egui::Response {
+    let response = ui.interact(rect, id, Sense::click());
+    let fill = if response.hovered() {
+        p.window_button_hover
+    } else {
+        p.window_button_bg
+    };
+    let radius = (rect.height() * 0.5).round() as u8;
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(radius), fill);
+    let color = p.window_button_fg;
+    let stroke = Stroke::new(1.5, color);
+    let c = rect.center();
+    let painter = ui.painter();
+    match kind {
+        WindowButtonKind::Minimize => {
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - 5.0, c.y),
+                    egui::pos2(c.x + 5.0, c.y),
+                ],
+                stroke,
+            );
+        }
+        WindowButtonKind::Maximize => {
+            let r = Rect::from_center_size(c, egui::vec2(9.0, 9.0));
+            painter.rect_stroke(
+                r,
+                CornerRadius::same(1),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        WindowButtonKind::Restore => {
+            let front = Rect::from_min_size(
+                egui::pos2(c.x - 4.25, c.y - 1.75),
+                egui::vec2(7.5, 7.5),
+            );
+            let back = Rect::from_min_size(
+                egui::pos2(c.x - 1.75, c.y - 4.25),
+                egui::vec2(7.5, 7.5),
+            );
+            painter.rect_stroke(
+                back,
+                CornerRadius::same(1),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_filled(front, CornerRadius::same(1), fill);
+            painter.rect_stroke(
+                front,
+                CornerRadius::same(1),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        WindowButtonKind::Close => {
+            let r = 4.5;
+            painter.line_segment(
+                [egui::pos2(c.x - r, c.y - r), egui::pos2(c.x + r, c.y + r)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x + r, c.y - r), egui::pos2(c.x - r, c.y + r)],
+                stroke,
+            );
+        }
+    }
+    response
+}
+
+#[derive(Clone, Copy)]
+enum SearchButtonKind {
+    Previous,
+    Next,
+    Close,
+}
+
+fn paint_search_glyph(ui: &Ui, rect: Rect, color: Color32) {
+    let c = rect.center() + egui::vec2(-1.0, -0.5);
+    let stroke = Stroke::new(1.35, color);
+    ui.painter().circle_stroke(c, 4.0, stroke);
+    ui.painter().line_segment(
+        [
+            egui::pos2(c.x + 2.8, c.y + 2.8),
+            egui::pos2(c.x + 5.4, c.y + 5.4),
+        ],
+        stroke,
+    );
+}
+
+fn paint_search_button(
+    ui: &mut Ui,
+    kind: SearchButtonKind,
+    enabled: bool,
+    p: theme::Palette,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), Sense::click());
+    let hovered = response.hovered() && enabled;
+    if hovered {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), p.tab_hover);
+    }
+    let color = if !enabled {
+        p.muted.gamma_multiply(0.35)
+    } else if hovered {
+        p.fg
+    } else {
+        p.muted
+    };
+    let stroke = Stroke::new(1.45, color);
+    let c = rect.center();
+    let painter = ui.painter();
+    match kind {
+        SearchButtonKind::Previous => {
+            painter.line_segment(
+                [egui::pos2(c.x - 3.2, c.y + 1.8), egui::pos2(c.x, c.y - 1.5)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x, c.y - 1.5), egui::pos2(c.x + 3.2, c.y + 1.8)],
+                stroke,
+            );
+        }
+        SearchButtonKind::Next => {
+            painter.line_segment(
+                [egui::pos2(c.x - 3.2, c.y - 1.8), egui::pos2(c.x, c.y + 1.5)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x, c.y + 1.5), egui::pos2(c.x + 3.2, c.y - 1.8)],
+                stroke,
+            );
+        }
+        SearchButtonKind::Close => {
+            let r = 3.6;
+            painter.line_segment(
+                [egui::pos2(c.x - r, c.y - r), egui::pos2(c.x + r, c.y + r)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x + r, c.y - r), egui::pos2(c.x - r, c.y + r)],
+                stroke,
+            );
+        }
+    }
+    response
+}
+
 fn paint_dotted_underline(ui: &Ui, rect: Rect, color: Color32) {
     let y = (rect.bottom() - 2.0).max(rect.top());
     let mut x = rect.left();
@@ -45,7 +208,7 @@ fn find_matches(text: &str, query: &str) -> Vec<(usize, usize)> {
     if query.is_empty() {
         return Vec::new();
     }
-    if query.is_ascii() {
+    if query.is_ascii() && text.is_ascii() {
         let tb = text.as_bytes();
         let qb = query.as_bytes();
         let mut matches = Vec::new();
@@ -64,24 +227,33 @@ fn find_matches(text: &str, query: &str) -> Vec<(usize, usize)> {
     if qlower.is_empty() {
         return Vec::new();
     }
-    let mut window: std::collections::VecDeque<(char, usize, usize)> =
-        std::collections::VecDeque::with_capacity(qlower.len());
-    let mut matches = Vec::new();
-    for (byte, ch) in text.char_indices() {
+    // Map each lowercased character back to its original character and byte
+    // span so matches always stay aligned to original UTF-8 character boundaries.
+    let mut lowered: Vec<(char, usize, usize, usize)> = Vec::new();
+    for (char_index, (byte, ch)) in text.char_indices().enumerate() {
         let end = byte + ch.len_utf8();
         for lc in ch.to_lowercase() {
-            window.push_back((lc, byte, end));
-            if window.len() > qlower.len() {
-                window.pop_front();
-            }
-            if window.len() == qlower.len()
-                && window.iter().zip(qlower.iter()).all(|((wc, _, _), qc)| wc == qc)
-            {
-                let start = window.front().unwrap().1;
-                let match_end = window.back().unwrap().2;
-                matches.push((start, match_end));
-                window.clear();
-            }
+            lowered.push((lc, byte, end, char_index));
+        }
+    }
+    let mut matches = Vec::new();
+    let mut i = 0usize;
+    while i + qlower.len() <= lowered.len() {
+        let end_index = i + qlower.len() - 1;
+        let starts_on_char_boundary = i == 0 || lowered[i - 1].3 != lowered[i].3;
+        let ends_on_char_boundary =
+            end_index + 1 == lowered.len() || lowered[end_index + 1].3 != lowered[end_index].3;
+        if starts_on_char_boundary
+            && ends_on_char_boundary
+            && lowered[i..=end_index]
+                .iter()
+                .zip(qlower.iter())
+                .all(|((wc, _, _, _), qc)| wc == qc)
+        {
+            matches.push((lowered[i].1, lowered[end_index].2));
+            i += qlower.len();
+        } else {
+            i += 1;
         }
     }
     matches
@@ -312,19 +484,59 @@ impl App {
             .exact_height(38.0)
             .frame(
                 egui::Frame::new()
-                    .fill(p.tabbar_bg)
+                    .fill(Color32::TRANSPARENT)
                     .inner_margin(Margin::ZERO),
             )
             .show_separator_line(false)
             .show(ctx, |ui| {
                 let bar = ui.max_rect();
+                let radius = if self.window_state.maximized {
+                    0
+                } else {
+                    theme::WINDOW_CORNER_RADIUS
+                };
+                ui.painter().rect_filled(
+                    bar,
+                    CornerRadius {
+                        nw: radius,
+                        ne: radius,
+                        sw: 0,
+                        se: 0,
+                    },
+                    p.tabbar_bg,
+                );
+                let drag_resp = ui.interact(
+                    bar,
+                    ui.id().with("window_drag"),
+                    Sense::click_and_drag(),
+                );
+                if drag_resp.drag_started() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if drag_resp.double_clicked() {
+                    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                }
                 ui.painter()
                     .hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, p.border));
 
-                let right = bar.right() - 6.0;
+                let right = bar.right() - 7.0;
+                let win_btn_size = egui::vec2(24.0, 24.0);
+                let close_rect = Rect::from_min_size(
+                    egui::pos2(right - win_btn_size.x, bar.top() + 7.0),
+                    win_btn_size,
+                );
+                let max_rect = Rect::from_min_size(
+                    egui::pos2(close_rect.left() - 7.0 - win_btn_size.x, bar.top() + 7.0),
+                    win_btn_size,
+                );
+                let min_rect = Rect::from_min_size(
+                    egui::pos2(max_rect.left() - 7.0 - win_btn_size.x, bar.top() + 7.0),
+                    win_btn_size,
+                );
                 let menu_w = 28.0;
                 let menu_btn_rect = Rect::from_min_size(
-                    egui::pos2(right - menu_w, bar.top() + 6.0),
+                    egui::pos2(min_rect.left() - 10.0 - menu_w, bar.top() + 6.0),
                     egui::vec2(menu_w, 26.0),
                 );
                 menu_rect = menu_btn_rect;
@@ -524,6 +736,55 @@ impl App {
                 );
                 if menu_resp.on_hover_text(menu_tooltip).clicked() {
                     menu_clicked = true;
+                }
+
+                let min_resp = paint_window_button(
+                    ui,
+                    min_rect,
+                    ui.id().with("window_min"),
+                    WindowButtonKind::Minimize,
+                    p,
+                );
+                if min_resp
+                    .on_hover_text(self.t("最小化", "Minimize"))
+                    .clicked()
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+                let maximized = self.window_state.maximized;
+                let max_resp = paint_window_button(
+                    ui,
+                    max_rect,
+                    ui.id().with("window_max"),
+                    if maximized {
+                        WindowButtonKind::Restore
+                    } else {
+                        WindowButtonKind::Maximize
+                    },
+                    p,
+                );
+                if max_resp
+                    .on_hover_text(if maximized {
+                        self.t("还原", "Restore")
+                    } else {
+                        self.t("最大化", "Maximize")
+                    })
+                    .clicked()
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                }
+                let close_resp = paint_window_button(
+                    ui,
+                    close_rect,
+                    ui.id().with("window_close"),
+                    WindowButtonKind::Close,
+                    p,
+                );
+                if close_resp
+                    .on_hover_text(self.t("关闭", "Close"))
+                    .clicked()
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
 
@@ -798,8 +1059,13 @@ impl App {
             .width_range(280.0..=max_panel_width)
             .frame(
                 egui::Frame::new()
-                    .fill(p.bg)
-                    .inner_margin(Margin::ZERO),
+                    .fill(Color32::TRANSPARENT)
+                    .inner_margin(Margin {
+                        left: 0,
+                        right: 8,
+                        top: 0,
+                        bottom: 0,
+                    }),
             )
             .show_separator_line(false)
             .show(ctx, |ui| {
@@ -816,6 +1082,7 @@ impl App {
                     scroll = scroll.vertical_scroll_offset(offset);
                 }
                 let blocks = &self.panel_blocks;
+                let error_tip = self.t("这一段翻译失败", "This block failed to translate");
                 let out = scroll.show(ui, |ui| {
                     egui::Frame::new()
                         .inner_margin(Margin {
@@ -842,88 +1109,181 @@ impl App {
                                     .wrap(),
                                 );
                             } else {
+                                // Render all translation blocks in one selectable label. Egui's
+                                // cross-widget text selection drops the selection when one end
+                                // scrolls out of view; a single galley keeps drag-selection alive
+                                // while wheel-scrolling the panel.
+                                let mut text = String::new();
+                                let mut sections: Vec<egui::text::LayoutSection> = Vec::new();
+                                let mut block_spans: Vec<(usize, usize)> =
+                                    Vec::with_capacity(blocks.len());
+                                let mut block_texts: Vec<String> = Vec::with_capacity(blocks.len());
+                                let mut char_pos = 0usize;
                                 for (index, block) in blocks.iter().enumerate() {
                                     let color = match block.state {
                                         BlockUiState::Pending | BlockUiState::Streaming => p.muted,
                                         BlockUiState::Done | BlockUiState::Error => p.fg,
                                     };
-                                    let text = if matches!(block.state, BlockUiState::Streaming)
-                                        && block.translated.is_empty()
-                                    {
-                                        " "
-                                    } else {
-                                        block.display_text()
-                                    };
-                                    let label = egui::Label::new(
-                                        RichText::new(text)
-                                            .font(FontId::proportional(font_size))
-                                            .color(color)
-                                            .line_height(Some(line_height)),
-                                    )
-                                    .wrap()
-                                    .sense(Sense::click());
-                                    let response = ui.add(label);
-                                    let can_copy = !text.trim().is_empty();
+                                    let block_text =
+                                        if matches!(block.state, BlockUiState::Streaming)
+                                            && block.translated.is_empty()
+                                        {
+                                            " ".to_string()
+                                        } else {
+                                            block.display_text().to_string()
+                                        };
+                                    let start_char = char_pos;
+                                    let start_byte = text.len();
+                                    text.push_str(&block_text);
+                                    char_pos += block_text.chars().count();
+                                    let end_char = char_pos;
+                                    if index + 1 < blocks.len() {
+                                        text.push_str("\n\n");
+                                        char_pos += 2;
+                                    }
+                                    let end_byte = text.len();
+                                    sections.push(egui::text::LayoutSection {
+                                        leading_space: 0.0,
+                                        byte_range: start_byte..end_byte,
+                                        format: egui::text::TextFormat {
+                                            font_id: FontId::proportional(font_size),
+                                            color,
+                                            line_height: Some(line_height),
+                                            ..Default::default()
+                                        },
+                                    });
+                                    block_spans.push((start_char, end_char));
+                                    block_texts.push(block_text);
+                                }
+                                let mut job = egui::text::LayoutJob::default();
+                                job.text = text;
+                                job.wrap = egui::text::TextWrapping {
+                                    max_width: ui.available_width(),
+                                    ..Default::default()
+                                };
+                                job.break_on_newline = true;
+                                job.sections = sections;
+                                let galley = ui.fonts(|f| f.layout_job(job));
+                                let label =
+                                    egui::Label::new(egui::WidgetText::Galley(galley.clone()))
+                                        .selectable(true)
+                                        .sense(Sense::click());
+                                let response = ui.add(label);
+                                let x_range = response.rect.x_range();
+                                let mut block_rects: Vec<Rect> = Vec::with_capacity(blocks.len());
+                                for &(start_char, end_char) in &block_spans {
+                                    let top_rel = galley
+                                        .pos_from_ccursor(egui::text::CCursor::new(start_char))
+                                        .min
+                                        .y;
+                                    let bottom_rel = galley
+                                        .pos_from_ccursor(egui::text::CCursor::new(end_char))
+                                        .max
+                                        .y;
+                                    let top = response.rect.top() + top_rel;
+                                    let bottom = (response.rect.top() + bottom_rel).max(top + 1.0);
+                                    block_rects.push(Rect::from_min_max(
+                                        egui::pos2(x_range.min, top),
+                                        egui::pos2(x_range.max, bottom),
+                                    ));
+                                }
+                                let block_at_y = |y: f32| -> usize {
+                                    let mut best = 0usize;
+                                    let mut best_dist = f32::INFINITY;
+                                    for (i, rect) in block_rects.iter().enumerate() {
+                                        let dist = if y < rect.top() {
+                                            rect.top() - y
+                                        } else if y > rect.bottom() {
+                                            y - rect.bottom()
+                                        } else {
+                                            0.0
+                                        };
+                                        if dist < best_dist {
+                                            best_dist = dist;
+                                            best = i;
+                                        }
+                                    }
+                                    best
+                                };
+                                for (index, block) in blocks.iter().enumerate() {
+                                    if matches!(block.state, BlockUiState::Error) {
+                                        paint_dotted_underline(ui, block_rects[index], p.muted);
+                                    }
+                                    raw_blocks.push((
+                                        block_rects[index].top(),
+                                        block_rects[index].bottom(),
+                                    ));
+                                }
+                                if response.hovered() {
+                                    if let Some(pos) = response.hover_pos() {
+                                        let hovered = block_at_y(pos.y);
+                                        if matches!(blocks[hovered].state, BlockUiState::Error) {
+                                            let _ = response.clone().on_hover_text(error_tip);
+                                        }
+                                    }
+                                }
+                                let context_id = ui.id().with("translation_context_block");
+                                if response.secondary_clicked() {
+                                    if let Some(pos) = response.interact_pointer_pos() {
+                                        let index = block_at_y(pos.y);
+                                        ui.memory_mut(|m| {
+                                            m.data.insert_temp(context_id, index);
+                                        });
+                                    }
+                                }
+                                if response.clicked() {
+                                    if let Some(pos) = response.interact_pointer_pos() {
+                                        clicked_block = Some(block_at_y(pos.y));
+                                    }
+                                }
+                                let menu_index = ui
+                                    .memory(|m| m.data.get_temp::<usize>(context_id))
+                                    .unwrap_or(0)
+                                    .min(blocks.len().saturating_sub(1));
+                                response.context_menu(|ui| {
+                                    let menu_w = 132.0;
+                                    ui.set_width(menu_w);
+                                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
+                                    let menu_text = block_texts
+                                        .get(menu_index)
+                                        .map(String::as_str)
+                                        .unwrap_or("");
+                                    let can_copy = !menu_text.trim().is_empty();
                                     let has_multiple = blocks.len() > 1;
-                                    response.context_menu(|ui| {
-                                        let menu_w = 132.0;
-                                        ui.set_width(menu_w);
-                                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
-                                        if can_copy
+                                    if can_copy
+                                        && theme::menu_item_enabled(
+                                            ui,
+                                            "ctx_copy_block",
+                                            if zh { "复制" } else { "Copy" },
+                                            "",
+                                            menu_w,
+                                            can_copy,
+                                        )
+                                        .clicked()
+                                    {
+                                        ui.ctx().copy_text(menu_text.to_string());
+                                        ui.close_menu();
+                                    }
+                                    if has_multiple {
+                                        let can_copy_all = block_texts
+                                            .iter()
+                                            .any(|text| !text.trim().is_empty());
+                                        if can_copy_all
                                             && theme::menu_item_enabled(
                                                 ui,
-                                                "ctx_copy_block",
-                                                if zh { "复制" } else { "Copy" },
+                                                "ctx_copy_all_blocks",
+                                                if zh { "复制全部" } else { "Copy All" },
                                                 "",
                                                 menu_w,
-                                                can_copy,
+                                                can_copy_all,
                                             )
                                             .clicked()
                                         {
-                                            ui.ctx().copy_text(text.to_string());
+                                            ui.ctx().copy_text(block_texts.join("\n\n"));
                                             ui.close_menu();
                                         }
-                                        if has_multiple {
-                                            let can_copy_all = blocks
-                                                .iter()
-                                                .any(|b| !b.display_text().trim().is_empty());
-                                            if can_copy_all
-                                                && theme::menu_item_enabled(
-                                                    ui,
-                                                    "ctx_copy_all_blocks",
-                                                    if zh { "复制全部" } else { "Copy All" },
-                                                    "",
-                                                    menu_w,
-                                                    can_copy_all,
-                                                )
-                                                .clicked()
-                                            {
-                                                let all = blocks
-                                                    .iter()
-                                                    .map(PanelBlock::display_text)
-                                                    .collect::<Vec<_>>()
-                                                    .join("\n\n");
-                                                ui.ctx().copy_text(all);
-                                                ui.close_menu();
-                                            }
-                                        }
-                                    });
-                                    if matches!(block.state, BlockUiState::Error) {
-                                        paint_dotted_underline(ui, response.rect, p.muted);
-                                        let hovered = response.clone().on_hover_text(
-                                            self.t("这一段翻译失败", "This block failed to translate"),
-                                        );
-                                        if hovered.clicked() {
-                                            clicked_block = Some(index);
-                                        }
-                                    } else if response.clicked() {
-                                        clicked_block = Some(index);
                                     }
-                                    raw_blocks.push((response.rect.top(), response.rect.bottom()));
-                                    if index + 1 < blocks.len() {
-                                        ui.add_space(line_height);
-                                    }
-                                }
+                                });
                             }
                         });
                 });
@@ -999,8 +1359,13 @@ impl App {
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::new()
-                        .fill(p.bg)
-                        .inner_margin(Margin::ZERO),
+                        .fill(Color32::TRANSPARENT)
+                        .inner_margin(Margin {
+                            left: 0,
+                            right: 8,
+                            top: 0,
+                            bottom: 0,
+                        }),
                 )
                 .show(ctx, |ui| {
                     // CodeMirror-style search panel inside the editor pane.
@@ -1018,99 +1383,257 @@ impl App {
                         );
                         let match_count = find_cache_matches.len();
                         egui::TopBottomPanel::top("editor_find_bar")
-                            .exact_height(38.0)
+                            .exact_height(48.0)
                             .frame(
                                 egui::Frame::new()
-                                    .fill(p.tabbar_bg)
-                                    .inner_margin(Margin::symmetric(10, 6)),
+                                    .fill(Color32::TRANSPARENT)
+                                    .inner_margin(Margin::symmetric(10, 7)),
                             )
                             .show_separator_line(false)
                             .show_inside(ui, |ui| {
-                                ui.painter().hline(
-                                    ui.max_rect().x_range(),
-                                    ui.max_rect().bottom() - 0.5,
-                                    Stroke::new(1.0, p.border),
+                                let panel_rect = ui.max_rect();
+                                let card_w = (panel_rect.width() - 2.0)
+                                    .clamp(240.0, 400.0)
+                                    .min(panel_rect.width());
+                                let card_h = panel_rect.height().min(34.0);
+                                let card_rect = Rect::from_min_size(
+                                    egui::pos2(
+                                        panel_rect.right() - card_w,
+                                        panel_rect.center().y - card_h * 0.5,
+                                    ),
+                                    egui::vec2(card_w, card_h),
                                 );
-                                ui.horizontal_centered(|ui| {
-                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
-                                    let input_id = egui::Id::new("find_query_input");
-                                    let mut layouter = |ui: &Ui, text: &str, wrap_width: f32| {
-                                        theme::layout_text(
-                                            ui,
-                                            text,
-                                            wrap_width,
-                                            FontId::proportional(12.0),
-                                            p.fg,
-                                            12.0 * 1.4,
-                                        )
-                                    };
-                                    let resp = theme::input_frame(ui, |ui| {
-                                        ui.set_width(220.0);
-                                        let output = TextEdit::singleline(&mut find_query)
-                                            .id(input_id)
-                                            .frame(false)
-                                            .margin(Margin::ZERO)
-                                            .font(FontId::proportional(12.0))
-                                            .text_color(p.fg)
-                                            .hint_text(RichText::new(if zh { "查找" } else { "Find" }).size(12.0).color(p.muted))
-                                            .desired_width(f32::INFINITY)
-                                            .layouter(&mut layouter)
-                                            .show(ui);
-                                        let menu = theme::text_edit_context_menu(&output, &mut find_query, zh, false);
-                                        (output.response, menu.changed)
-                                    });
-                                    let (input_resp, menu_changed) = resp.inner;
-                                    if find_focus {
-                                        input_resp.request_focus();
-                                        find_focus = false;
-                                    }
-                                    if input_resp.changed() || menu_changed {
-                                        query_changed = true;
-                                    }
-                                    let count_text = if find_query.is_empty() {
-                                        String::new()
-                                    } else if match_count == 0 {
-                                        if zh { "无结果".into() } else { "No results".into() }
-                                    } else {
-                                        format!("{}/{}", find_current.min(match_count.saturating_sub(1)) + 1, match_count)
-                                    };
-                                    if !count_text.is_empty() {
-                                        ui.label(RichText::new(count_text).size(11.5).color(p.muted));
-                                    }
-                                    if theme::button(ui, "find_prev", "↑", theme::ButtonKind::Header, false)
-                                        .on_hover_text(if zh { "上一个" } else { "Previous" })
-                                        .clicked()
-                                    {
-                                        find_jump = Some(-1);
-                                    }
-                                    if theme::button(ui, "find_next", "↓", theme::ButtonKind::Header, false)
-                                        .on_hover_text(if zh { "下一个" } else { "Next" })
-                                        .clicked()
-                                    {
-                                        find_jump = Some(1);
-                                    }
-                                    if theme::button(ui, "find_close", "×", theme::ButtonKind::Header, false)
-                                        .on_hover_text(if zh { "关闭" } else { "Close" })
-                                        .clicked()
-                                    {
-                                        find_open = false;
-                                        pending_focus_editor = true;
-                                    }
-                                    let (esc, enter, shift_enter) = ui.input(|i| {
-                                        (
-                                            i.key_pressed(egui::Key::Escape),
-                                            i.key_pressed(egui::Key::Enter),
-                                            i.modifiers.shift,
-                                        )
-                                    });
-                                    let input_focused = input_resp.has_focus() || ui.memory(|m| m.focused() == Some(input_id));
-                                    if esc && input_focused {
-                                        find_open = false;
-                                        pending_focus_editor = true;
-                                    } else if enter && input_focused {
-                                        find_jump = Some(if shift_enter { -1 } else { 1 });
-                                    }
-                                });
+                                let inner_rect = card_rect.shrink2(egui::vec2(10.0, 5.0));
+                                let inner_w = inner_rect.width();
+                                let focused = std::cell::Cell::new(false);
+                                let shadow = egui::epaint::Shadow {
+                                    offset: [0, 2],
+                                    blur: 12,
+                                    spread: 0,
+                                    color: Color32::from_black_alpha(18),
+                                };
+                                ui.painter()
+                                    .add(shadow.as_shape(card_rect, CornerRadius::same(10)));
+                                ui.painter().rect(
+                                    card_rect,
+                                    CornerRadius::same(10),
+                                    p.bg,
+                                    Stroke::new(1.0, p.border),
+                                    egui::StrokeKind::Inside,
+                                );
+                                ui.scope_builder(
+                                    egui::UiBuilder::new()
+                                        .max_rect(inner_rect)
+                                        .layout(Layout::left_to_right(Align::Center)),
+                                    |ui| {
+                                        ui.horizontal_centered(|ui| {
+                                                        ui.spacing_mut().item_spacing =
+                                                            egui::vec2(4.0, 0.0);
+                                                        let (icon_rect, _) = ui.allocate_exact_size(
+                                                            egui::vec2(16.0, 24.0),
+                                                            Sense::hover(),
+                                                        );
+                                                        paint_search_glyph(ui, icon_rect, p.muted);
+                                                        let input_w = (inner_w
+                                                            - 16.0
+                                                            - 44.0
+                                                            - 24.0 * 3.0
+                                                            - 4.0 * 5.0)
+                                                            .max(80.0);
+                                                        let input_id =
+                                                            egui::Id::new("find_query_input");
+                                                        let mut layouter =
+                                                            |ui: &Ui,
+                                                             text: &str,
+                                                             wrap_width: f32| {
+                                                                theme::layout_text(
+                                                                    ui,
+                                                                    text,
+                                                                    wrap_width,
+                                                                    FontId::proportional(12.5),
+                                                                    p.fg,
+                                                                    12.5 * 1.4,
+                                                                )
+                                                            };
+                                                        let (input_resp, menu_changed) = ui
+                                                            .allocate_ui_with_layout(
+                                                                egui::vec2(input_w, 24.0),
+                                                                Layout::left_to_right(
+                                                                    Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    ui.set_width(input_w);
+                                                                    let output =
+                                                                        TextEdit::singleline(
+                                                                            &mut find_query,
+                                                                        )
+                                                                        .id(input_id)
+                                                                        .frame(false)
+                                                                        .margin(Margin::ZERO)
+                                                                        .font(
+                                                                            FontId::proportional(
+                                                                                12.5,
+                                                                            ),
+                                                                        )
+                                                                        .text_color(p.fg)
+                                                                        .hint_text(
+                                                                            RichText::new(
+                                                                                if zh {
+                                                                                    "查找"
+                                                                                } else {
+                                                                                    "Find"
+                                                                                },
+                                                                            )
+                                                                            .size(12.5)
+                                                                            .color(p.muted),
+                                                                        )
+                                                                        .desired_width(
+                                                                            f32::INFINITY,
+                                                                        )
+                                                                        .layouter(&mut layouter)
+                                                                        .show(ui);
+                                                                    let menu =
+                                                                        theme::text_edit_context_menu(
+                                                                            &output,
+                                                                            &mut find_query,
+                                                                            zh,
+                                                                            false,
+                                                                        );
+                                                                    (
+                                                                        output.response,
+                                                                        menu.changed,
+                                                                    )
+                                                                },
+                                                            )
+                                                            .inner;
+                                                        if find_focus {
+                                                            input_resp.request_focus();
+                                                            find_focus = false;
+                                                        }
+                                                        if input_resp.changed() || menu_changed
+                                                        {
+                                                            query_changed = true;
+                                                        }
+                                                        let count_text = if find_query.is_empty()
+                                                        {
+                                                            String::new()
+                                                        } else if match_count == 0 {
+                                                            if zh {
+                                                                "无结果".into()
+                                                            } else {
+                                                                "No results".into()
+                                                            }
+                                                        } else {
+                                                            format!(
+                                                                "{}/{}",
+                                                                find_current.min(
+                                                                    match_count
+                                                                        .saturating_sub(1)
+                                                                ) + 1,
+                                                                match_count
+                                                            )
+                                                        };
+                                                        ui.allocate_ui_with_layout(
+                                                            egui::vec2(44.0, 24.0),
+                                                            Layout::right_to_left(Align::Center),
+                                                            |ui| {
+                                                                if !count_text.is_empty() {
+                                                                    ui.label(
+                                                                        RichText::new(count_text)
+                                                                            .size(11.5)
+                                                                            .color(p.muted),
+                                                                    );
+                                                                }
+                                                            },
+                                                        );
+                                                        let has_matches = match_count > 0;
+                                                        if paint_search_button(
+                                                            ui,
+                                                            SearchButtonKind::Previous,
+                                                            has_matches,
+                                                            p,
+                                                        )
+                                                        .on_hover_text(if zh {
+                                                            "上一个"
+                                                        } else {
+                                                            "Previous"
+                                                        })
+                                                        .clicked()
+                                                            && has_matches
+                                                        {
+                                                            find_jump = Some(-1);
+                                                        }
+                                                        if paint_search_button(
+                                                            ui,
+                                                            SearchButtonKind::Next,
+                                                            has_matches,
+                                                            p,
+                                                        )
+                                                        .on_hover_text(if zh {
+                                                            "下一个"
+                                                        } else {
+                                                            "Next"
+                                                        })
+                                                        .clicked()
+                                                            && has_matches
+                                                        {
+                                                            find_jump = Some(1);
+                                                        }
+                                                        if paint_search_button(
+                                                            ui,
+                                                            SearchButtonKind::Close,
+                                                            true,
+                                                            p,
+                                                        )
+                                                        .on_hover_text(if zh {
+                                                            "关闭"
+                                                        } else {
+                                                            "Close"
+                                                        })
+                                                        .clicked()
+                                                        {
+                                                            find_open = false;
+                                                            pending_focus_editor = true;
+                                                        }
+                                                        let (esc, enter, shift_enter) =
+                                                            ui.input(|i| {
+                                                                (
+                                                                    i.key_pressed(
+                                                                        egui::Key::Escape,
+                                                                    ),
+                                                                    i.key_pressed(
+                                                                        egui::Key::Enter,
+                                                                    ),
+                                                                    i.modifiers.shift,
+                                                                )
+                                                            });
+                                                        let input_focused =
+                                                            input_resp.has_focus()
+                                                                || ui.memory(|m| {
+                                                                    m.focused() == Some(input_id)
+                                                                });
+                                                        if esc && input_focused {
+                                                            find_open = false;
+                                                            pending_focus_editor = true;
+                                                        } else if enter && input_focused {
+                                                            find_jump = Some(if shift_enter {
+                                                                -1
+                                                            } else {
+                                                                1
+                                                            });
+                                                        }
+                                                        focused.set(input_focused);
+                                        });
+                                    },
+                                );
+                                if focused.get() {
+                                    ui.painter().rect_stroke(
+                                        card_rect,
+                                        CornerRadius::same(10),
+                                        Stroke::new(1.0, p.accent),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
                             });
                         if query_changed {
                             find_current = usize::MAX;
@@ -1466,7 +1989,7 @@ impl App {
             .exact_height(26.0)
             .frame(
                 egui::Frame::new()
-                    .fill(p.bg)
+                    .fill(Color32::TRANSPARENT)
                     .inner_margin(Margin {
                         left: 12,
                         right: 12,
@@ -1516,6 +2039,86 @@ impl App {
                         );
                     });
             });
+    }
+
+    pub fn handle_window_resize(&self, ctx: &egui::Context) {
+        if self.window_state.maximized {
+            return;
+        }
+        let edge = 5.0;
+        let rect = ctx.screen_rect();
+        let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+            return;
+        };
+        if !rect.contains(pos) {
+            return;
+        }
+        let left = pos.x - rect.left() <= edge;
+        let right = rect.right() - pos.x <= edge;
+        let top = pos.y - rect.top() <= edge;
+        let bottom = rect.bottom() - pos.y <= edge;
+        let (direction, cursor) = match (left, right, top, bottom) {
+            (true, _, true, _) => (
+                egui::ResizeDirection::NorthWest,
+                egui::CursorIcon::ResizeNwSe,
+            ),
+            (_, true, true, _) => (
+                egui::ResizeDirection::NorthEast,
+                egui::CursorIcon::ResizeNeSw,
+            ),
+            (true, _, _, true) => (
+                egui::ResizeDirection::SouthWest,
+                egui::CursorIcon::ResizeNeSw,
+            ),
+            (_, true, _, true) => (
+                egui::ResizeDirection::SouthEast,
+                egui::CursorIcon::ResizeNwSe,
+            ),
+            (true, _, _, _) => (egui::ResizeDirection::West, egui::CursorIcon::ResizeHorizontal),
+            (_, true, _, _) => (egui::ResizeDirection::East, egui::CursorIcon::ResizeHorizontal),
+            (_, _, true, _) => (egui::ResizeDirection::North, egui::CursorIcon::ResizeVertical),
+            (_, _, _, true) => (egui::ResizeDirection::South, egui::CursorIcon::ResizeVertical),
+            _ => return,
+        };
+        ctx.set_cursor_icon(cursor);
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+        }
+    }
+
+    pub fn window_background(&self, ctx: &egui::Context) {
+        let p = theme::palette_ctx(ctx);
+        let radius = if self.window_state.maximized {
+            0
+        } else {
+            theme::WINDOW_CORNER_RADIUS
+        };
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        painter.rect_filled(
+            ctx.screen_rect(),
+            CornerRadius::same(radius),
+            p.bg,
+        );
+    }
+
+    pub fn window_border(&self, ctx: &egui::Context) {
+        let p = theme::palette_ctx(ctx);
+        let radius = if self.window_state.maximized {
+            0
+        } else {
+            theme::WINDOW_CORNER_RADIUS
+        };
+        let rect = ctx.screen_rect().shrink(0.5);
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("window_border"),
+        ));
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(radius),
+            Stroke::new(1.0, p.border),
+            egui::StrokeKind::Inside,
+        );
     }
 
     pub fn handle_close_request(&mut self, ctx: &egui::Context) {

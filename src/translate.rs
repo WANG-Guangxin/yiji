@@ -169,7 +169,9 @@ pub fn split_paragraphs(source: &str) -> Vec<Block> {
             }
         } else if let Some(open) = parse_fence_open(line) {
             fence = Some(open);
-            pure_fence = false;
+            if !closed_fence_in_block {
+                pure_fence = false;
+            }
         } else if closed_fence_in_block {
             pure_fence = false;
         }

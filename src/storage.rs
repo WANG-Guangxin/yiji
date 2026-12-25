@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const APP_DIR_NAME: &str = "org.wgxls.yiji";
 const MAX_AUDIT_ENTRIES: usize = 500;
+const MAX_AUDIT_STALE_ENTRIES: usize = 64;
 const MAX_AUDIT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 20_000;
 const MAX_CACHE_STALE_LINES: usize = 256;
@@ -43,9 +44,47 @@ fn open_private_append(path: &Path) -> std::io::Result<fs::File> {
     Ok(file)
 }
 
+fn resolve_write_target(path: &Path) -> std::io::Result<PathBuf> {
+    let mut target = path.to_path_buf();
+    for _ in 0..40 {
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link = fs::read_link(&target)?;
+                target = if link.is_absolute() {
+                    link
+                } else {
+                    target
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(link)
+                };
+            }
+            Ok(_) => return Ok(target),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(target),
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "too many levels of symbolic links",
+    ))
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(parent: &Path) {
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_parent: &Path) {}
+
 pub fn write_file_atomic(path: &Path, content: &[u8], private: bool) -> std::io::Result<()> {
     static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
-    let parent = path
+    let target = resolve_write_target(path)?;
+    let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
@@ -54,7 +93,7 @@ pub fn write_file_atomic(path: &Path, content: &[u8], private: bool) -> std::io:
     } else {
         fs::create_dir_all(parent)?;
     }
-    let file_name = path
+    let file_name = target
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "file".to_string());
@@ -68,7 +107,9 @@ pub fn write_file_atomic(path: &Path, content: &[u8], private: bool) -> std::io:
         None
     } else {
         use std::os::unix::fs::PermissionsExt;
-        fs::metadata(path).ok().map(|m| m.permissions().mode())
+        fs::metadata(&target)
+            .ok()
+            .map(|m| m.permissions().mode() & 0o777)
     };
     let mut options = OpenOptions::new();
     options.create_new(true).write(true);
@@ -95,7 +136,8 @@ pub fn write_file_atomic(path: &Path, content: &[u8], private: bool) -> std::io:
                 let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
             }
         }
-        fs::rename(&tmp, path)?;
+        fs::rename(&tmp, &target)?;
+        sync_parent_dir(parent);
         Ok(())
     })();
     if result.is_err() {
@@ -683,6 +725,7 @@ pub struct AuditLog {
     pub entries: Vec<AuditEntry>,
     entry_sizes: Vec<usize>,
     total_bytes: usize,
+    stale_entries: usize,
     path: PathBuf,
     loaded: bool,
 }
@@ -693,6 +736,7 @@ impl AuditLog {
             entries: Vec::new(),
             entry_sizes: Vec::new(),
             total_bytes: 0,
+            stale_entries: 0,
             path: data_dir().join("audit").join("requests.jsonl"),
             loaded: false,
         }
@@ -706,6 +750,7 @@ impl AuditLog {
         self.entries.clear();
         self.entry_sizes.clear();
         self.total_bytes = 0;
+        self.stale_entries = 0;
         let Ok(raw) = fs::read_to_string(&self.path) else {
             return;
         };
@@ -733,20 +778,20 @@ impl AuditLog {
         }
     }
 
-    fn trim_to_size(&mut self) -> bool {
-        let mut dropped = false;
+    fn trim_to_size(&mut self) -> usize {
+        let mut dropped = 0usize;
         if self.entries.len() > MAX_AUDIT_ENTRIES {
             let drop_count = self.entries.len() - MAX_AUDIT_ENTRIES;
             let dropped_bytes: usize = self.entry_sizes.drain(0..drop_count).sum();
             self.total_bytes = self.total_bytes.saturating_sub(dropped_bytes);
             self.entries.drain(0..drop_count);
-            dropped = true;
+            dropped += drop_count;
         }
         while self.entries.len() > 1 && self.total_bytes > MAX_AUDIT_BYTES {
             let sz = self.entry_sizes.remove(0);
             self.total_bytes = self.total_bytes.saturating_sub(sz);
             self.entries.remove(0);
-            dropped = true;
+            dropped += 1;
         }
         dropped
     }
@@ -758,8 +803,8 @@ impl AuditLog {
         self.entries.push(entry);
         self.entry_sizes.push(size);
         self.total_bytes += size;
-        let dropped = self.trim_to_size();
-        if dropped
+        self.stale_entries += self.trim_to_size();
+        if self.stale_entries >= MAX_AUDIT_STALE_ENTRIES
             || fs::metadata(&self.path)
                 .map(|m| m.len() as usize > MAX_AUDIT_BYTES)
                 .unwrap_or(false)
@@ -772,7 +817,7 @@ impl AuditLog {
         }
     }
 
-    fn rewrite(&self) {
+    fn rewrite(&mut self) {
         let mut content = self
             .entries
             .iter()
@@ -782,7 +827,9 @@ impl AuditLog {
         if !content.is_empty() {
             content.push('\n');
         }
-        let _ = write_file_atomic(&self.path, content.as_bytes(), true);
+        if write_file_atomic(&self.path, content.as_bytes(), true).is_ok() {
+            self.stale_entries = 0;
+        }
     }
 
     pub fn delete(&mut self, id: &str) -> bool {
@@ -801,6 +848,7 @@ impl AuditLog {
         self.entries.clear();
         self.entry_sizes.clear();
         self.total_bytes = 0;
+        self.stale_entries = 0;
         self.loaded = true;
         let _ = fs::remove_file(&self.path);
     }
@@ -809,6 +857,7 @@ impl AuditLog {
         self.entries.clear();
         self.entry_sizes.clear();
         self.total_bytes = 0;
+        self.stale_entries = 0;
         self.loaded = false;
         self.load();
     }
@@ -958,6 +1007,31 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_follows_symlink_and_preserves_link() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!(
+            "yiji-atomic-symlink-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.txt");
+        let link = dir.join("link.txt");
+        fs::write(&target, "old").unwrap();
+        symlink("target.txt", &link).unwrap();
+        write_file_atomic(&link, b"new", false).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(entries.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn cache_evicts_oldest_inserted_key() {
         let dir = std::env::temp_dir().join(format!(
@@ -993,6 +1067,7 @@ mod tests {
             entries: Vec::new(),
             entry_sizes: Vec::new(),
             total_bytes: 0,
+            stale_entries: 0,
             path: path.clone(),
             loaded: true,
         };
@@ -1001,10 +1076,18 @@ mod tests {
         }
         assert_eq!(log.entries.len(), MAX_AUDIT_ENTRIES);
         assert_eq!(log.entry_sizes.len(), MAX_AUDIT_ENTRIES);
+        assert_eq!(log.stale_entries, 5);
         let raw = fs::read_to_string(&path).unwrap();
-        assert_eq!(raw.lines().count(), MAX_AUDIT_ENTRIES);
+        assert_eq!(raw.lines().count(), MAX_AUDIT_ENTRIES + 5);
         assert_eq!(log.entries.first().unwrap().id, "e-5");
         assert_eq!(log.total_bytes, log.entry_sizes.iter().sum::<usize>());
+
+        log.stale_entries = MAX_AUDIT_STALE_ENTRIES - 1;
+        log.record(sample_entry("compact-trigger", 1));
+        assert_eq!(log.stale_entries, 0);
+        let raw = fs::read_to_string(&path).unwrap();
+        assert_eq!(raw.lines().count(), MAX_AUDIT_ENTRIES);
+        assert_eq!(log.entries.first().unwrap().id, "e-6");
         if let Some(dir) = path.parent() {
             let _ = fs::remove_dir_all(dir);
         }
@@ -1017,6 +1100,7 @@ mod tests {
             entries: Vec::new(),
             entry_sizes: Vec::new(),
             total_bytes: 0,
+            stale_entries: 0,
             path: path.clone(),
             loaded: true,
         };
@@ -1039,6 +1123,7 @@ mod tests {
             entries: Vec::new(),
             entry_sizes: Vec::new(),
             total_bytes: 0,
+            stale_entries: 0,
             path,
             loaded: false,
         };

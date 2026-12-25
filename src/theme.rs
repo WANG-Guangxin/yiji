@@ -4,6 +4,8 @@ use eframe::egui::{
 };
 use std::sync::Arc;
 
+pub const WINDOW_CORNER_RADIUS: u8 = 12;
+
 /// Colors copied from the original TypeScript/Electron renderer styles.css.
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -20,6 +22,9 @@ pub struct Palette {
     pub toast_bg: Color32,
     pub success: Color32,
     pub danger: Color32,
+    pub window_button_bg: Color32,
+    pub window_button_hover: Color32,
+    pub window_button_fg: Color32,
 }
 
 impl Palette {
@@ -38,6 +43,9 @@ impl Palette {
             toast_bg: Color32::from_rgb(0x2b, 0x2b, 0x2e),
             success: Color32::from_rgb(0x22, 0xa0, 0x6b),
             danger: Color32::from_rgb(0xd1, 0x43, 0x43),
+            window_button_bg: Color32::from_rgb(0xe1, 0xe1, 0xe1),
+            window_button_hover: Color32::from_rgb(0xd4, 0xd4, 0xd6),
+            window_button_fg: Color32::from_rgb(0x00, 0x00, 0x00),
         }
     }
 
@@ -56,6 +64,9 @@ impl Palette {
             toast_bg: Color32::from_rgb(0x3a, 0x3a, 0x3f),
             success: Color32::from_rgb(0x22, 0xa0, 0x6b),
             danger: Color32::from_rgb(0xd1, 0x43, 0x43),
+            window_button_bg: Color32::from_rgb(0x3a, 0x3a, 0x3e),
+            window_button_hover: Color32::from_rgb(0x4a, 0x4a, 0x50),
+            window_button_fg: Color32::from_rgb(0xf0, 0xf0, 0xf2),
         }
     }
 }
@@ -160,6 +171,12 @@ pub fn install(ctx: &egui::Context) {
             style.spacing.interact_size = egui::vec2(36.0, 24.0);
             style.spacing.menu_margin = Margin::same(6);
             style.spacing.window_margin = Margin::same(18);
+            // Keep the floating scrollbar at a constant width instead of
+            // animating thicker/thinner on hover, which can flicker near edges.
+            let mut scroll = egui::style::ScrollStyle::floating();
+            scroll.bar_width = 6.0;
+            scroll.floating_width = 6.0;
+            style.spacing.scroll = scroll;
             style.text_styles.insert(TextStyle::Small, FontId::proportional(11.5));
             style.text_styles.insert(TextStyle::Body, FontId::proportional(13.0));
             style.text_styles.insert(TextStyle::Button, FontId::proportional(13.0));

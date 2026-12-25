@@ -44,6 +44,11 @@ fn preserves_blank_lines_inside_fenced_code_blocks() {
     assert_eq!(masked.values.len(), 1);
     assert!(masked.text.starts_with("说明\n⟦0⟧"));
     assert_eq!(restore(&masked.text, &masked.values), mixed);
+
+    let adjacent = "```\nfirst\n```\n```\nsecond\n```";
+    let adjacent_blocks = split_paragraphs(adjacent);
+    assert_eq!(adjacent_blocks.len(), 1);
+    assert!(!adjacent_blocks[0].translatable);
 }
 
 #[test]

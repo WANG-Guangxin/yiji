@@ -541,6 +541,10 @@ impl App {
         }
         if was_active {
             let next = index.min(self.tabs.len() - 1);
+            // The old active index now points at the next tab; clear it so
+            // activate_index does not overwrite that tab's cursor/scroll with
+            // the closed tab's state.
+            self.active = usize::MAX;
             self.activate_index(next, true);
             if self.panel_visible {
                 self.retranslate_force = true;
@@ -1153,6 +1157,10 @@ fn viewport_window_state(ctx: &egui::Context, prev: &WindowState) -> WindowState
 }
 
 impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let prev_window = self.window_state.clone();
         self.window_state = viewport_window_state(ctx, &self.window_state);
@@ -1168,6 +1176,8 @@ impl eframe::App for App {
 
         self.handle_shortcuts(ctx);
         self.handle_dropped_files(ctx);
+        self.handle_window_resize(ctx);
+        self.window_background(ctx);
         self.top_bar(ctx);
         self.settings_window(ctx);
         self.audit_window(ctx);
@@ -1184,6 +1194,7 @@ impl eframe::App for App {
         }
         self.central_editor(ctx, pending_editor);
         self.finish_scroll_sync(ctx, pending_editor, pending_panel);
+        self.window_border(ctx);
         self.toast_overlay(ctx);
         self.handle_close_request(ctx);
 
@@ -1275,6 +1286,12 @@ mod parity_tests {
         let cjk = find_matches(unicode, "世界");
         assert_eq!(cjk.len(), 1);
         assert_eq!(&unicode[cjk[0].0..cjk[0].1], "世界");
+
+        let expanded = "İİ";
+        let expanded_matches = find_matches(expanded, "İ");
+        assert_eq!(expanded_matches, vec![(0, 2), (2, 4)]);
+        assert!(find_matches("İ", "i").is_empty());
+        assert_eq!(find_matches("Kelvin", "k"), vec![(0, 3)]);
     }
 
     #[test]

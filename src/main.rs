@@ -19,6 +19,8 @@ fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_app_id("org.wgxls.yiji")
         .with_title("Yiji")
+        .with_decorations(false)
+        .with_transparent(true)
         .with_icon(icon)
         .with_inner_size([
             saved.window.width.max(720.0),
