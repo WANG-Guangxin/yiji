@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Yiji
+Comment=A minimal notepad with AI translation
+Exec=yiji %F
+Icon=yiji
+Terminal=false
+Categories=Utility;TextEditor;
+MimeType=text/plain;
+StartupWMClass=org.wgxls.yiji
+Keywords=notepad;editor;translation;
