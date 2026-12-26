@@ -1,6 +1,6 @@
 [package]
 name = "yiji"
-version = "0.3.10"
+version = "0.3.11"
 edition = "2024"
 description = "A minimal notepad with AI translation, written in Rust."
 license = "MIT"
