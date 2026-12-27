@@ -92,7 +92,7 @@ jobs:
           else
             cp target/release/yiji "dist/${OUT}/yiji"
             chmod +x "dist/${OUT}/yiji"
-            cp assets/icon.png "dist/${OUT}/yiji.png"
+            cp assets/icon-512.png "dist/${OUT}/yiji.png"
             cp packaging/linux/yiji.desktop "dist/${OUT}/yiji.desktop"
             cp packaging/linux/install.sh "dist/${OUT}/install.sh"
             cp packaging/linux/README.txt "dist/${OUT}/README.txt"
